@@ -17,7 +17,7 @@ import java.util.concurrent.Executors
 
 /** Shared helpers: dp, simple views, and running work through Shizuku off the main thread. */
 open class BaseActivity : Activity() {
-    protected val worker = Executors.newSingleThreadExecutor()
+    internal val worker = Executors.newSingleThreadExecutor()
     @Volatile protected var busy = false
 
     fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
