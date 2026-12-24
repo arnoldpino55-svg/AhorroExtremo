@@ -33,6 +33,12 @@ class Sh(private val svc: IShellService, private val c: Context) {
     }
 }
 
+data class UnlockReport(
+    val unlockedCount: Int,
+    val stillBlocked: List<String>,
+    val scannedCount: Int
+)
+
 object Engine {
     class S(val ns: String, val key: String, val value: String?)
 
@@ -67,6 +73,41 @@ object Engine {
 
     private fun q(v: String) = "'" + v.replace("'", "'\\''") + "'"
 
+    private fun parsePackages(out: String): Set<String> =
+        out.lines()
+            .map { it.trim().removePrefix("package:") }
+            .filter { Apps.validPkg(it) }
+            .toSet()
+
+    private fun listPackages(sh: Sh, flag: String): Set<String> {
+        val r = sh.run("pm list packages " + flag + " --user 0", quiet = true)
+        if (r.ok) return parsePackages(r.out)
+        val r2 = sh.run("pm list packages " + flag, quiet = true)
+        return if (r2.ok) parsePackages(r2.out) else emptySet()
+    }
+
+    private fun suspendedFromPm(c: Context): Set<String> {
+        val out = HashSet<String>()
+        val list = runCatching {
+            c.packageManager.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)
+        }.getOrDefault(emptyList())
+        for (ai in list) {
+            if (!Apps.isSystem(ai) && Apps.isSuspended(ai)) out += ai.packageName
+        }
+        return out
+    }
+
+    private fun disabledUserFromPm(c: Context): Set<String> {
+        val out = HashSet<String>()
+        val list = runCatching {
+            c.packageManager.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)
+        }.getOrDefault(emptyList())
+        for (ai in list) {
+            if (!Apps.isSystem(ai) && !ai.enabled) out += ai.packageName
+        }
+        return out
+    }
+
     private fun nightMode(sh: Sh): String? {
         val r = sh.run("cmd uimode night")
         if (!r.ok) return null
@@ -90,8 +131,14 @@ object Engine {
 
     private fun put(sh: Sh, s: S, v: String) = sh.run("settings put " + s.ns + " " + s.key + " " + q(v))
 
+    fun notifyExternalUi(c: Context) {
+        runCatching { AhorroWidgetProvider.updateAll(c) }
+        runCatching { AhorroTileService.requestUpdate(c) }
+    }
+
     fun activate(c: Context, sh: Sh) {
-        log(c, "=== ACTIVAR MODO ===")
+        val strongFreeze = Prefs.freezeAppsEnabled(c)
+        log(c, if (strongFreeze) "=== ACTIVAR MODO (FUERTE: CONGELAR) ===" else "=== ACTIVAR MODO (SEGURO: SIN PLOMO) ===")
         var saved = Prefs.saved(c)
         if (!saved.optBoolean("_ok")) {
             saved = JSONObject()
@@ -110,22 +157,30 @@ object Engine {
         }
         Prefs.setModeActive(c, true)
 
-        // 1. Freeze the chosen user apps
+        // 1. Apply app power saving to chosen user apps
         val protected = Apps.protectedSet(c)
         val pm = c.packageManager
         for (pkg in Prefs.freeze(c)) {
             if (!Apps.validPkg(pkg)) continue
-            if (pkg in protected) { log(c, "• " + pkg + " está protegida, no se congela"); continue }
+            if (pkg in protected) { log(c, "• " + pkg + " está protegida, no se toca"); continue }
             val ai = runCatching { pm.getApplicationInfo(pkg, PackageManager.MATCH_DISABLED_COMPONENTS) }.getOrNull()
             if (ai == null) { log(c, "• " + pkg + " ya no está instalada"); continue }
-            if (Apps.isSystem(ai)) { log(c, "• " + pkg + " es del sistema, no se congela"); continue }
-            Prefs.addEverFrozen(c, pkg)
-            val r = sh.run("pm disable-user --user 0 " + pkg)
-            if (!(r.ok && r.out.contains("disabled", ignoreCase = true))) {
-                log(c, "  disable-user no funcionó; se intenta pausar (suspend)")
-                sh.run("pm suspend --user 0 " + pkg)
+            if (Apps.isSystem(ai)) { log(c, "• " + pkg + " es del sistema, no se toca"); continue }
+            if (strongFreeze) {
+                Prefs.addEverFrozen(c, pkg)
+                val r = sh.run("pm disable-user --user 0 " + pkg)
+                if (!(r.ok && r.out.contains("disabled", ignoreCase = true))) {
+                    log(c, "  disable-user no funcionó; se intenta pausar (suspend)")
+                    sh.run("pm suspend --user 0 " + pkg)
+                }
+                sh.run("am force-stop " + pkg)
+            } else {
+                // Safe default: force-stop + restrict background without disabling or suspending icons
+                sh.run("am force-stop " + pkg)
+                sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND ignore")
+                sh.run("am set-standby-bucket " + pkg + " restricted")
+                Prefs.addRestrictedByMode(c, pkg)
             }
-            sh.run("am force-stop " + pkg)
         }
 
         // 2. Settings
@@ -140,25 +195,152 @@ object Engine {
         runCatching { ContentResolver.setMasterSyncAutomatically(false); log(c, "✓ sincronización automática apagada") }
             .onFailure { log(c, "✗ sincronización: " + it) }
         log(c, "=== MODO ACTIVO ===")
+        notifyExternalUi(c)
     }
 
     fun unfreezeAll(c: Context, sh: Sh) {
-        val list = Prefs.everFrozen(c)
-        if (list.isEmpty()) { log(c, "No hay apps congeladas por Ahorro Extremo."); return }
+        val list = HashSet(Prefs.everFrozen(c))
+        // Also pick up any user apps currently disabled or suspended even if prefs were reset on reinstall
+        val userPkgs = listPackages(sh, "-3")
+        val disabledNow = listPackages(sh, "-d").intersect(userPkgs)
+        val suspendedNow = suspendedFromPm(c).intersect(userPkgs)
+        list.addAll(disabledNow)
+        list.addAll(suspendedNow)
+
+        if (list.isEmpty()) {
+            log(c, "No hay apps congeladas o pausadas.")
+            return
+        }
         for (pkg in list) {
             if (!Apps.validPkg(pkg)) { Prefs.removeEverFrozen(c, pkg); continue }
-            val e = sh.run("pm enable --user 0 " + pkg)
-            val u = sh.run("pm unsuspend --user 0 " + pkg)
+            var e = sh.run("pm enable --user 0 " + pkg)
+            if (!e.ok) e = sh.run("pm enable --user 0 " + pkg)
+            var u = sh.run("pm unsuspend --user 0 " + pkg)
+            if (!u.ok) u = sh.run("pm unsuspend --user 0 " + pkg)
+            sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow", quiet = true)
+            sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
             val installed = sh.run("pm path " + pkg, quiet = true).ok
-            if (e.ok || u.ok || !installed) Prefs.removeEverFrozen(c, pkg)
+            if ((e.ok && u.ok) || !installed) Prefs.removeEverFrozen(c, pkg)
         }
         val left = Prefs.everFrozen(c)
         if (left.isNotEmpty()) log(c, "Quedaron sin descongelar: " + left.joinToString())
     }
 
+    /**
+     * Emergency unlock for all grey (suspended/disabled) user apps.
+     * Works even after reinstalling the APK (does NOT depend on saved Prefs/ZzzPrefs).
+     * Never enables disabled system apps.
+     */
+    fun unlockAllGreyApps(c: Context, sh: Sh): UnlockReport {
+        log(c, "=== DESBLOQUEAR APPS EN PLOMO (TODAS) ===")
+        val userPkgs = listPackages(sh, "-3")
+        val disabledBefore = listPackages(sh, "-d")
+        val disabledUserBefore = disabledBefore.intersect(userPkgs)
+        val suspendedBeforePm = suspendedFromPm(c)
+        val disabledBeforePm = disabledUserFromPm(c)
+
+        val everFrozen = Prefs.everFrozen(c)
+        val modeRest = Prefs.restrictedByMode(c)
+        val zzzSusp = ZzzPrefs.suspended(c)
+        val zzzRest = ZzzPrefs.restricted(c)
+        val zzzHib = ZzzPrefs.hibernated(c)
+
+        // Only user (-3) packages + packages explicitly recorded by this app
+        val targets = LinkedHashSet<String>().apply {
+            addAll(userPkgs)
+            addAll(everFrozen)
+            addAll(modeRest)
+            addAll(zzzSusp)
+            addAll(zzzRest)
+            addAll(zzzHib)
+        }.filter { Apps.validPkg(it) }.toSet()
+
+        val knownBlocked = targets.filter {
+            it in disabledUserBefore || it in disabledBeforePm || it in suspendedBeforePm ||
+                it in everFrozen || it in zzzSusp
+        }.toSet()
+
+        log(c, "Escaneadas: " + targets.size + " apps de usuario (" + knownBlocked.size + " detectadas en plomo/registradas)")
+
+        // 1. Individually enable + unsuspend every detected/recorded app with retry
+        for (pkg in knownBlocked) {
+            var e = sh.run("pm enable --user 0 " + pkg)
+            if (!e.ok) e = sh.run("pm enable --user 0 " + pkg)
+            var u = sh.run("pm unsuspend --user 0 " + pkg)
+            if (!u.ok) u = sh.run("pm unsuspend --user 0 " + pkg)
+        }
+
+        // 2. Sweep pm unsuspend across all remaining user (-3) apps in fast batches
+        val remaining = (targets - knownBlocked).toList()
+        for (chunk in remaining.chunked(20)) {
+            val args = chunk.joinToString(" ")
+            sh.run("for p in " + args + "; do pm unsuspend --user 0 \"\$p\" >/dev/null 2>&1; done", quiet = true)
+        }
+
+        // 3. Restore background permissions & standby bucket on all touched/known apps
+        val toRestoreBg = HashSet<String>().apply {
+            addAll(knownBlocked)
+            addAll(modeRest)
+            addAll(zzzRest)
+            addAll(zzzHib)
+        }.filter { Apps.validPkg(it) }
+        for (pkg in toRestoreBg) {
+            sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow", quiet = true)
+            sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
+        }
+
+        // 4. Re-verify real Android state
+        val disabledAfter = listPackages(sh, "-d").intersect(targets)
+        val suspendedAfter = suspendedFromPm(c).intersect(targets)
+        val stillBlocked = (disabledAfter + suspendedAfter).sorted()
+        val stillBlockedSet = stillBlocked.toSet()
+
+        // 5. Clean prefs ONLY for packages confirmed unlocked (or uninstalled)
+        val newEver = HashSet(everFrozen)
+        val newModeRest = HashSet(modeRest)
+        val newZzzSusp = HashSet(zzzSusp)
+        val newZzzRest = HashSet(zzzRest)
+        val newZzzHib = HashSet(zzzHib)
+
+        for (pkg in (everFrozen + modeRest + zzzSusp + zzzRest + zzzHib)) {
+            val installed = pkg in userPkgs || sh.run("pm path " + pkg, quiet = true).ok
+            if (pkg !in stillBlockedSet || !installed) {
+                newEver -= pkg
+                newModeRest -= pkg
+                newZzzSusp -= pkg
+                newZzzRest -= pkg
+                newZzzHib -= pkg
+            }
+        }
+        everFrozen.forEach { if (it !in newEver) Prefs.removeEverFrozen(c, it) }
+        modeRest.forEach { if (it !in newModeRest) Prefs.removeRestrictedByMode(c, it) }
+        ZzzPrefs.setSuspended(c, newZzzSusp)
+        ZzzPrefs.setRestricted(c, newZzzRest)
+        ZzzPrefs.setHibernated(c, newZzzHib)
+
+        val unlockedCount = knownBlocked.count { it !in stillBlockedSet }
+        log(c, "Desbloqueo completado: " + unlockedCount + " restauradas, " + stillBlocked.size + " siguen bloqueadas.")
+        if (stillBlocked.isNotEmpty()) {
+            log(c, "Siguen bloqueadas: " + stillBlocked.joinToString())
+        }
+        notifyExternalUi(c)
+        return UnlockReport(unlockedCount, stillBlocked, targets.size)
+    }
+
     fun restoreAll(c: Context, sh: Sh) {
         log(c, "=== RESTAURAR ===")
         unfreezeAll(c, sh)
+
+        // Restore background restrictions applied by Safe Mode
+        val modeRest = Prefs.restrictedByMode(c)
+        for (pkg in modeRest) {
+            if (!Apps.validPkg(pkg)) { Prefs.removeRestrictedByMode(c, pkg); continue }
+            val a = sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow", quiet = true)
+            val b = sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
+            val installed = sh.run("pm path " + pkg, quiet = true).ok
+            if ((a.ok && b.ok) || !installed) Prefs.removeRestrictedByMode(c, pkg)
+        }
+
         val saved = Prefs.saved(c)
         if (saved.optBoolean("_ok")) {
             for (s in SETTINGS) {
@@ -186,6 +368,7 @@ object Engine {
         }
         Prefs.setModeActive(c, false)
         log(c, "=== LISTO ===")
+        notifyExternalUi(c)
     }
 
     /** Force-stops running user apps (not protected; active ones only if includeActive) and kills background processes. */

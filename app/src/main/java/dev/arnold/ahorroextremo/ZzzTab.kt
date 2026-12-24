@@ -19,7 +19,7 @@ import android.widget.ListView
 import android.widget.Switch
 import android.widget.TextView
 
-/** Tab 2: Zzz / Apps (force-stop, background restriction, running analyzer, Samsung Deep Sleep shortcut). */
+/** Tab 2: Zzz / Apps (force-stop, background restriction, emergency unlock, running analyzer, Samsung Deep Sleep shortcut). */
 class ZzzTab(private val host: MainActivity) {
     val view: View
 
@@ -33,6 +33,7 @@ class ZzzTab(private val host: MainActivity) {
     private val restrictButton: Button
     private val unrestrictButton: Button
     private val wakeAllButton: Button
+    private val unlockGreyButton: Button
     private val analyzeButton: Button
 
     private var allApps: List<AppItem> = emptyList()
@@ -72,7 +73,12 @@ class ZzzTab(private val host: MainActivity) {
         }
         root.addView(busyText)
 
-        zzzButton = host.button("Zzz (Forzar cierre)", Color.rgb(0, 229, 255), Color.BLACK, 52) {
+        unlockGreyButton = host.button("DESBLOQUEAR APPS EN PLOMO (TODAS)", Color.rgb(30, 136, 229), Color.WHITE, 46) {
+            host.runUnlockAllGreyApps { rebuildRows() }
+        }.apply { textSize = 13f }
+        root.addView(unlockGreyButton)
+
+        zzzButton = host.button("Zzz (Forzar cierre)", Color.rgb(0, 229, 255), Color.BLACK, 48) {
             runZzz()
         }
         root.addView(zzzButton)
@@ -107,7 +113,7 @@ class ZzzTab(private val host: MainActivity) {
         root.addView(suspendSwitch)
         root.addView(
             host.text(
-                "Nota: una app pausada (pm suspend) no se puede abrir hasta despausarla.",
+                "Recomendado APAGADO: pausar (pm suspend) deja el ícono en plomo y bloqueado hasta despausar.",
                 11f, Color.GRAY
             )
         )
@@ -123,7 +129,7 @@ class ZzzTab(private val host: MainActivity) {
         actionRow2.addView(wakeAllButton)
         root.addView(actionRow2)
 
-        val samsungBtn = host.button("Suspensión profunda de Samsung", Color.rgb(28, 30, 48), Color.rgb(180, 200, 255), 42) {
+        val samsungBtn = host.button("Suspensión profunda de Samsung", Color.rgb(28, 30, 48), Color.rgb(180, 200, 255), 40) {
             openSamsungDeepSleep()
         }.apply { textSize = 13f }
         root.addView(samsungBtn)
@@ -188,7 +194,7 @@ class ZzzTab(private val host: MainActivity) {
     fun onBusyChanged(isBusy: Boolean, title: String) {
         busyText.text = if (isBusy) title else ""
         busyText.visibility = if (isBusy) View.VISIBLE else View.GONE
-        listOf(zzzButton, restrictButton, unrestrictButton, wakeAllButton, analyzeButton).forEach {
+        listOf(zzzButton, restrictButton, unrestrictButton, wakeAllButton, unlockGreyButton, analyzeButton).forEach {
             it.isEnabled = !isBusy
             it.alpha = if (isBusy) 0.5f else 1f
         }
@@ -318,14 +324,14 @@ class ZzzTab(private val host: MainActivity) {
         var count = 0
         var skippedFrozen = 0
         host.runWithShell(
-            if (restrict) "Restringiendo apps…" else "Quitando restricciones…",
+            if (restrict) "Restringiendo apps…" else "Quitando restricciones y desbloqueando…",
             action = { sh ->
                 val everFrozen = Prefs.everFrozen(host)
                 val rest = HashSet(ZzzPrefs.restricted(host))
                 val susp = HashSet(ZzzPrefs.suspended(host))
                 val hib = HashSet(ZzzPrefs.hibernated(host))
                 for (pkg in targets) {
-                    if (pkg in everFrozen) {
+                    if (restrict && pkg in everFrozen) {
                         skippedFrozen++
                         continue
                     }
@@ -341,12 +347,14 @@ class ZzzTab(private val host: MainActivity) {
                     } else {
                         sh.run("cmd appops set $pkg RUN_IN_BACKGROUND allow")
                         sh.run("am set-standby-bucket $pkg active")
-                        rest -= pkg
-                        if (pkg in susp) {
-                            sh.run("pm unsuspend --user 0 $pkg")
+                        val e = sh.run("pm enable --user 0 $pkg")
+                        val u = sh.run("pm unsuspend --user 0 $pkg")
+                        if (e.ok && u.ok) {
+                            rest -= pkg
                             susp -= pkg
+                            hib -= pkg
+                            Prefs.removeEverFrozen(host, pkg)
                         }
-                        hib -= pkg
                     }
                     count++
                 }
@@ -375,39 +383,44 @@ class ZzzTab(private val host: MainActivity) {
             addAll(ZzzPrefs.suspended(host))
         }
         if (touched.isEmpty()) {
-            host.toast("No hay apps restringidas o hibernadas por Zzz.")
+            AlertDialog.Builder(host)
+                .setTitle("Despertar / Desbloquear todo")
+                .setMessage("No hay apps guardadas en la lista de Zzz, pero puedo revisar y desbloquear cualquier app en plomo del teléfono ahora mismo.")
+                .setPositiveButton("Desbloquear apps en plomo") { _, _ ->
+                    host.runUnlockAllGreyApps { rebuildRows() }
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
             return
         }
         AlertDialog.Builder(host)
             .setTitle("Despertar / Quitar todo")
-            .setMessage("Se quitarán las restricciones, pausas y estado de hibernación de ${touched.size} apps. No se toca lo congelado por el modo Ahorro.")
+            .setMessage("Se quitarán las restricciones, pausas y bloqueos de ${touched.size} apps (ejecutando siempre pm unsuspend y pm enable).")
             .setPositiveButton("Sí, quitar") { _, _ ->
                 var done = 0
-                var skipped = 0
                 host.runWithShell(
-                    "Despertando apps…",
+                    "Despertando y desbloqueando apps…",
                     action = { sh ->
-                        val everFrozen = Prefs.everFrozen(host)
-                        val susp = ZzzPrefs.suspended(host)
                         val newRest = HashSet(ZzzPrefs.restricted(host))
-                        val newSusp = HashSet(susp)
+                        val newSusp = HashSet(ZzzPrefs.suspended(host))
                         val newHib = HashSet(ZzzPrefs.hibernated(host))
                         for (pkg in touched) {
-                            if (pkg in everFrozen) {
-                                skipped++
-                                continue
-                            }
                             if (!Apps.validPkg(pkg)) {
                                 newRest -= pkg; newSusp -= pkg; newHib -= pkg
                                 continue
                             }
                             sh.run("cmd appops set $pkg RUN_IN_BACKGROUND allow")
                             sh.run("am set-standby-bucket $pkg active")
-                            if (pkg in susp) sh.run("pm unsuspend --user 0 $pkg")
-                            newRest -= pkg
-                            newSusp -= pkg
-                            newHib -= pkg
-                            done++
+                            val e = sh.run("pm enable --user 0 $pkg")
+                            val u = sh.run("pm unsuspend --user 0 $pkg")
+                            val installed = sh.run("pm path $pkg", quiet = true).ok
+                            if ((e.ok && u.ok) || !installed) {
+                                newRest -= pkg
+                                newSusp -= pkg
+                                newHib -= pkg
+                                Prefs.removeEverFrozen(host, pkg)
+                                done++
+                            }
                         }
                         ZzzPrefs.setRestricted(host, newRest)
                         ZzzPrefs.setSuspended(host, newSusp)
@@ -415,12 +428,7 @@ class ZzzTab(private val host: MainActivity) {
                     },
                     after = {
                         rebuildRows()
-                        val msg = if (skipped > 0) {
-                            "Despertadas: $done. Omitidas (congeladas por Ahorro): $skipped."
-                        } else {
-                            "Listo: $done apps despertadas."
-                        }
-                        host.toast(msg)
+                        host.toast("Listo: $done apps despertadas y desbloqueadas.")
                     }
                 )
             }
@@ -503,21 +511,21 @@ class ZzzTab(private val host: MainActivity) {
 
             val appRow = row as RowItem.App
             val holder: AppHolder
-            val root: View
+            val root: LinearLayout
             if (convertView == null || convertView.tag !is AppHolder) {
-                val ll = LinearLayout(host).apply {
+                root = LinearLayout(host).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(host.dp(4), host.dp(6), host.dp(4), host.dp(6))
+                    setPadding(host.dp(6), host.dp(6), host.dp(6), host.dp(6))
+                    setBackgroundColor(Color.BLACK)
                 }
                 val cb = CheckBox(host)
                 val iv = ImageView(host).apply {
                     layoutParams = LinearLayout.LayoutParams(host.dp(34), host.dp(34)).apply {
-                        leftMargin = host.dp(4)
-                        rightMargin = host.dp(10)
+                        setMargins(host.dp(4), 0, host.dp(8), 0)
                     }
                 }
-                val infoCol = LinearLayout(host).apply {
+                val textCol = LinearLayout(host).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
@@ -527,27 +535,29 @@ class ZzzTab(private val host: MainActivity) {
                 }
                 val badgeTv = TextView(host).apply {
                     textSize = 11f
-                    setTextColor(Color.GRAY)
+                    setTextColor(Color.rgb(150, 160, 180))
                 }
-                infoCol.addView(nameTv)
-                infoCol.addView(badgeTv)
+                textCol.addView(nameTv)
+                textCol.addView(badgeTv)
+
                 val protBtn = Button(host).apply {
                     isAllCaps = false
                     textSize = 11f
-                    setPadding(host.dp(8), 0, host.dp(8), 0)
+                    setPadding(host.dp(8), host.dp(2), host.dp(8), host.dp(2))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, host.dp(34)
                     )
                 }
-                ll.addView(cb)
-                ll.addView(iv)
-                ll.addView(infoCol)
-                ll.addView(protBtn)
+
+                root.addView(cb)
+                root.addView(iv)
+                root.addView(textCol)
+                root.addView(protBtn)
+
                 holder = AppHolder(cb, iv, nameTv, badgeTv, protBtn)
-                ll.tag = holder
-                root = ll
+                root.tag = holder
             } else {
-                root = convertView
+                root = convertView as LinearLayout
                 holder = convertView.tag as AppHolder
             }
 
@@ -557,11 +567,10 @@ class ZzzTab(private val host: MainActivity) {
 
             val badges = ArrayList<String>()
             if (pkg in runningPkgs) badges += "En ejecución"
-            if (pkg in Prefs.everFrozen(host)) badges += "Congelada (Ahorro)"
-            if (pkg in ZzzPrefs.hibernated(host)) badges += "Hibernada"
-            if (pkg in ZzzPrefs.restricted(host)) badges += "Restringida"
+            if (pkg in ZzzPrefs.hibernated(host)) badges += "Zzz"
+            if (pkg in ZzzPrefs.restricted(host)) badges += "2° plano restringido"
             if (pkg in ZzzPrefs.suspended(host)) badges += "Pausada"
-            if (appRow.hardProtected) badges += "Sistema/Protegida"
+            if (appRow.hardProtected) badges += "Protegida"
             holder.badgeTv.text = badges.joinToString(" · ")
             holder.badgeTv.visibility = if (badges.isEmpty()) View.GONE else View.VISIBLE
             holder.badgeTv.setTextColor(

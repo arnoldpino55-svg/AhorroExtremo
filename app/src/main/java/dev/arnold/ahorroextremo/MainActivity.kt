@@ -1,6 +1,5 @@
 package dev.arnold.ahorroextremo
 
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,7 +15,7 @@ import android.widget.Switch
 import android.widget.TextView
 import rikka.shizuku.Shizuku
 
-/** Main container with 3 bottom tabs: Ahorro (existing), Zzz / Apps, and MP3. */
+/** Main container with 3 bottom tabs: Ahorro (1-tap safe ON/OFF + unlock), Zzz / Apps, and MP3. */
 class MainActivity : BaseActivity() {
     companion object {
         const val EXTRA_OPEN_TAB = "open_tab"
@@ -32,12 +31,16 @@ class MainActivity : BaseActivity() {
     private lateinit var tabButtons: List<Button>
     private var currentTab = TAB_AHORRO
 
-    // Existing Ahorro tab views
+    // Ahorro tab views
     private lateinit var statusText: TextView
     private lateinit var shizukuButton: Button
-    private lateinit var modeBox: LinearLayout
-    private lateinit var activateButton: Button
-    private lateinit var restoreButton: Button
+    private lateinit var modeCard: LinearLayout
+    private lateinit var modeBannerText: TextView
+    private lateinit var modeSubText: TextView
+    private lateinit var toggleModeButton: Button
+    private lateinit var blackScreenButton: Button
+    private lateinit var unlockGreyButton: Button
+    private lateinit var strongFreezeSwitch: Switch
     private lateinit var busyText: TextView
     private lateinit var appsBox: LinearLayout
     private lateinit var countText: TextView
@@ -190,12 +193,12 @@ class MainActivity : BaseActivity() {
         worker.execute(task)
     }
 
-    // --- TAB 1: AHORRO (existing functionality preserved) ---
+    // --- TAB 1: AHORRO ---
 
     private fun buildAhorroView(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(30))
+            setPadding(dp(16), dp(16), dp(16), dp(30))
         }
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -206,34 +209,72 @@ class MainActivity : BaseActivity() {
             addView(col)
         }
 
-        col.addView(text("Ahorro Extremo", 28f, Color.rgb(61, 220, 132), true))
-        statusText = text("", 15f)
+        col.addView(text("Ahorro Extremo", 26f, Color.rgb(61, 220, 132), true))
+        statusText = text("", 14f)
         col.addView(statusText)
-        shizukuButton = button("Abrir Shizuku", Color.rgb(120, 90, 255), Color.WHITE) { openShizuku() }
+        shizukuButton = button("Abrir Shizuku", Color.rgb(120, 90, 255), Color.WHITE, 46) { openShizuku() }
         col.addView(shizukuButton)
 
-        modeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        modeBox.addView(text("El modo ahorro está ACTIVO.", 16f, Color.rgb(255, 200, 0), true))
-        modeBox.addView(button("Volver a la pantalla del modo", Color.rgb(40, 40, 40), Color.WHITE) { openMode() })
-        col.addView(modeBox)
+        // Top 1-tap status card
+        modeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(16, 20, 30))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, dp(10)) }
+        }
+        modeBannerText = text("MODO NORMAL", 20f, Color.rgb(61, 220, 132), true)
+        modeSubText = text("", 13f, Color.LTGRAY)
+        toggleModeButton = button("ACTIVAR AHORRO", Color.rgb(61, 220, 132), Color.BLACK, 68) { toggleModeOneTap() }
+        blackScreenButton = button("Pantalla negra (opcional)", Color.rgb(32, 36, 48), Color.WHITE, 46) { openMode() }
 
-        activateButton = button("ACTIVAR MODO", Color.rgb(61, 220, 132), Color.BLACK, 72) { activate() }
-        col.addView(activateButton)
-        restoreButton = button("RESTAURAR TODO", Color.rgb(255, 140, 0), Color.BLACK, 72) { confirmRestore() }
-        col.addView(restoreButton)
+        modeCard.addView(modeBannerText)
+        modeCard.addView(modeSubText)
+        modeCard.addView(toggleModeButton)
+        modeCard.addView(blackScreenButton)
+        col.addView(modeCard)
+
+        // Always-visible emergency unlock button
+        unlockGreyButton = button("DESBLOQUEAR APPS EN PLOMO (TODAS)", Color.rgb(30, 136, 229), Color.WHITE, 60) {
+            runUnlockAllGreyApps()
+        }
+        col.addView(unlockGreyButton)
         col.addView(
             text(
-                "\"Restaurar todo\" descongela todas las apps que esta app congeló y devuelve los ajustes como estaban. Úsalo si reiniciaste el teléfono con el modo activo.",
-                13f, Color.GRAY
+                "Devuelve a color todas tus apps pausadas o deshabilitadas aunque hayas reinstalado Ahorro Extremo. No toca apps del sistema.",
+                12f, Color.GRAY
             )
         )
+
         busyText = text("", 15f, Color.rgb(255, 200, 0), true)
         col.addView(busyText)
 
-        col.addView(text("Tus apps", 20f, Color.WHITE, true).apply { setPadding(0, dp(18), 0, dp(2)) })
+        // Safe mode vs Strong mode switch
+        strongFreezeSwitch = Switch(this).apply {
+            text = "Modo fuerte: pausar/congelar íconos (puede dejar apps en plomo)"
+            textSize = 13f
+            setTextColor(Color.rgb(255, 200, 120))
+            setPadding(0, dp(12), 0, dp(2))
+            isChecked = Prefs.freezeAppsEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                Prefs.setFreezeAppsEnabled(this@MainActivity, checked)
+                refresh()
+            }
+        }
+        col.addView(strongFreezeSwitch)
         col.addView(
             text(
-                "Encendido = Activa (la puedes usar en el modo). Apagado = Congelada (no abre ni gasta batería). Solo aparecen apps que tú instalaste: las del sistema, Teléfono, Mensajes, Ajustes, el teclado y Shizuku nunca se congelan.",
+                "Recomendado APAGADO (Modo seguro): cierra y restringe el 2° plano sin poner íconos en plomo, así puedes abrir cualquier app cuando la necesites.",
+                12f, Color.GRAY
+            )
+        )
+
+        col.addView(text("Tus apps", 20f, Color.WHITE, true).apply { setPadding(0, dp(16), 0, dp(2)) })
+        col.addView(
+            text(
+                "Encendido = Activa (no se toca en Ahorro). Apagado = Ahorrar (se cierra y restringe en 2° plano). Bancos, WhatsApp, Fotos, Teléfono, Mensajes, Teclado y Shizuku están protegidas automáticamente.",
                 13f, Color.GRAY
             )
         )
@@ -241,13 +282,13 @@ class MainActivity : BaseActivity() {
         col.addView(countText)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val half = { b: Button ->
-            b.layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            b.layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
                 setMargins(dp(3), dp(4), dp(3), dp(4))
             }
             b
         }
-        row.addView(half(button("Activar todas", Color.rgb(40, 40, 40), Color.WHITE) { setAll(false) }))
-        row.addView(half(button("Congelar todas", Color.rgb(40, 40, 40), Color.WHITE) { setAll(true) }))
+        row.addView(half(button("Dejar todas activas", Color.rgb(40, 40, 40), Color.WHITE) { setAll(false) }))
+        row.addView(half(button("Ahorrar en todas", Color.rgb(40, 40, 40), Color.WHITE) { setAll(true) }))
         col.addView(row)
         appsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         appsBox.addView(text("Cargando apps…", 14f, Color.GRAY))
@@ -260,7 +301,7 @@ class MainActivity : BaseActivity() {
         })
         logText = text("", 11f, Color.GRAY).apply { setTextIsSelectable(true) }
         col.addView(logText)
-        col.addView(text("Ahorro Extremo es software libre (GPL-3.0). Usa Shizuku.", 12f, Color.DKGRAY))
+        col.addView(text("Ahorro Extremo v0.2-seguro (GPL-3.0). Usa Shizuku.", 12f, Color.DKGRAY))
         return scroll
     }
 
@@ -293,17 +334,24 @@ class MainActivity : BaseActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (a.pkg in protected) {
-                row.addView(text("Protegida", 13f, Color.rgb(61, 220, 132)))
+                row.addView(TextView(this).apply {
+                    text = "Protegida"
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.rgb(61, 220, 132))
+                    setBackgroundColor(Color.rgb(20, 46, 32))
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                })
             } else {
                 val sw = Switch(this)
                 sw.isChecked = a.pkg !in freeze
-                sw.text = if (sw.isChecked) "Activa " else "Congelada "
+                sw.text = if (sw.isChecked) "Activa " else "Ahorro "
                 sw.setTextColor(if (sw.isChecked) Color.rgb(61, 220, 132) else Color.rgb(120, 170, 255))
                 sw.setOnCheckedChangeListener { v, checked ->
                     val s = HashSet(Prefs.freeze(this))
                     if (checked) s -= a.pkg else s += a.pkg
                     Prefs.setFreeze(this, s)
-                    v.text = if (checked) "Activa " else "Congelada "
+                    v.text = if (checked) "Activa " else "Ahorro "
                     (v as Switch).setTextColor(if (checked) Color.rgb(61, 220, 132) else Color.rgb(120, 170, 255))
                     updateCount()
                 }
@@ -321,8 +369,8 @@ class MainActivity : BaseActivity() {
     }
 
     private fun updateCount() {
-        val frozen = switches.count { !it.value.isChecked }
-        countText.text = "Activas: " + (switches.size - frozen) + "   ·   Congeladas: " + frozen
+        val selectedForSaving = switches.count { !it.value.isChecked }
+        countText.text = "Activas: " + (switches.size - selectedForSaving) + "   ·   En ahorro: " + selectedForSaving
     }
 
     private fun refresh() {
@@ -330,7 +378,7 @@ class MainActivity : BaseActivity() {
         statusText.text = when (st) {
             ShellClient.Status.NOT_INSTALLED -> "✗ Shizuku no está instalado"
             ShellClient.Status.NOT_RUNNING -> "✗ Shizuku no está iniciado. Ábrelo y toca Iniciar (Depuración inalámbrica)."
-            ShellClient.Status.NO_PERMISSION -> "• Shizuku está activo: falta darle permiso a Ahorro Extremo (toca Activar modo)"
+            ShellClient.Status.NO_PERMISSION -> "• Shizuku está activo: falta darle permiso a Ahorro Extremo"
             ShellClient.Status.READY -> "✓ Shizuku listo"
         }
         statusText.setTextColor(
@@ -339,10 +387,39 @@ class MainActivity : BaseActivity() {
         )
         shizukuButton.visibility = if (st == ShellClient.Status.READY) View.GONE else View.VISIBLE
         shizukuButton.text = if (st == ShellClient.Status.NOT_INSTALLED) "Instalar Shizuku" else "Abrir Shizuku"
-        modeBox.visibility = if (Prefs.modeActive(this)) View.VISIBLE else View.GONE
-        val pending = Prefs.everFrozen(this).size
-        restoreButton.text = if (pending > 0) "RESTAURAR TODO (" + pending + " congeladas)" else "RESTAURAR TODO"
+
+        val active = Prefs.modeActive(this)
+        val strong = Prefs.freezeAppsEnabled(this)
+        strongFreezeSwitch.isChecked = strong
+        if (active) {
+            modeCard.setBackgroundColor(Color.rgb(42, 28, 12))
+            modeBannerText.text = "AHORRO ACTIVO"
+            modeBannerText.setTextColor(Color.rgb(255, 175, 40))
+            modeSubText.text = if (strong) {
+                "Modo fuerte activo (apps congeladas). Toca abajo para restaurar todo."
+            } else {
+                "Modo seguro activo (sin apps en plomo). Toca abajo para volver a normal."
+            }
+            toggleModeButton.text = "DESACTIVAR Y RESTAURAR TODO"
+            toggleModeButton.setBackgroundColor(Color.rgb(255, 152, 0))
+            toggleModeButton.setTextColor(Color.BLACK)
+            blackScreenButton.visibility = View.VISIBLE
+        } else {
+            modeCard.setBackgroundColor(Color.rgb(14, 30, 22))
+            modeBannerText.text = "MODO NORMAL"
+            modeBannerText.setTextColor(Color.rgb(61, 220, 132))
+            modeSubText.text = if (strong) {
+                "Modo fuerte activado (pausará íconos al encender Ahorro)."
+            } else {
+                "Modo seguro listo: ahorra batería en 1 toque sin dejar apps en plomo."
+            }
+            toggleModeButton.text = "ACTIVAR AHORRO"
+            toggleModeButton.setBackgroundColor(Color.rgb(61, 220, 132))
+            toggleModeButton.setTextColor(Color.BLACK)
+            blackScreenButton.visibility = View.GONE
+        }
         refreshLog()
+        Engine.notifyExternalUi(this)
     }
 
     private fun refreshLog() {
@@ -352,41 +429,63 @@ class MainActivity : BaseActivity() {
 
     override fun onBusyChanged(isBusy: Boolean, title: String) {
         busyText.text = if (isBusy) title else ""
-        activateButton.isEnabled = !isBusy
-        restoreButton.isEnabled = !isBusy
-        activateButton.alpha = if (isBusy) 0.5f else 1f
-        restoreButton.alpha = if (isBusy) 0.5f else 1f
+        listOf(toggleModeButton, unlockGreyButton, blackScreenButton).forEach {
+            it.isEnabled = !isBusy
+            it.alpha = if (isBusy) 0.5f else 1f
+        }
         zzzTab.onBusyChanged(isBusy, title)
         if (!isBusy) refreshAll()
     }
 
-    private fun activate() {
-        val n = Prefs.freeze(this).size
-        AlertDialog.Builder(this).setTitle("¿Activar el modo ahorro?")
-            .setMessage(
-                "Se congelarán " + n + " apps y se apagarán Bluetooth, ubicación, NFC, animaciones, vibración y sincronización. La pantalla irá a 60 Hz y modo oscuro.\n\nLos datos móviles, el Wi-Fi y las llamadas siguen funcionando.\n\nAl tocar \"Salir del modo\" todo vuelve como estaba."
+    private fun toggleModeOneTap() {
+        if (Prefs.modeActive(this)) {
+            runWithShell(
+                "Desactivando y restaurando todo…",
+                action = { sh -> Engine.restoreAll(applicationContext, sh) },
+                after = {
+                    toast("Modo ahorro desactivado. Todo restaurado.")
+                    loadApps()
+                }
             )
-            .setPositiveButton("Activar") { _, _ ->
-                runWithShell(
-                    "Activando el modo… no cierres la app",
-                    action = { sh -> Engine.activate(applicationContext, sh) },
-                    after = { openMode() }
-                )
-            }
-            .setNegativeButton("Cancelar", null).show()
+        } else {
+            runWithShell(
+                "Activando Ahorro Extremo…",
+                action = { sh -> Engine.activate(applicationContext, sh) },
+                after = {
+                    toast("Ahorro Extremo activado.")
+                    refresh()
+                }
+            )
+        }
     }
 
-    private fun confirmRestore() {
-        AlertDialog.Builder(this).setTitle("¿Restaurar todo?")
-            .setMessage("Se descongelan todas las apps que Ahorro Extremo congeló y los ajustes vuelven a como estaban antes de activar el modo.")
-            .setPositiveButton("Restaurar") { _, _ ->
-                runWithShell(
-                    "Restaurando… no cierres la app",
-                    action = { sh -> Engine.restoreAll(applicationContext, sh) },
-                    after = { toast("Listo: todo restaurado."); loadApps() }
-                )
+    fun runUnlockAllGreyApps(onDone: (() -> Unit)? = null) {
+        var report: UnlockReport? = null
+        runWithShell(
+            "Desbloqueando todas las apps en plomo…",
+            action = { sh -> report = Engine.unlockAllGreyApps(applicationContext, sh) },
+            after = {
+                val r = report
+                loadApps()
+                onDone?.invoke()
+                if (r == null) {
+                    toast("Proceso terminado.")
+                } else if (r.stillBlocked.isEmpty()) {
+                    val msg = if (r.unlockedCount > 0) {
+                        "Listo: se desbloquearon ${r.unlockedCount} apps (escaneadas ${r.scannedCount}). Ninguna quedó en plomo."
+                    } else {
+                        "Listo: se revisaron ${r.scannedCount} apps y no quedaron apps en plomo."
+                    }
+                    toast(msg)
+                } else {
+                    alert(
+                        "Resultado del desbloqueo",
+                        "Desbloqueadas: " + r.unlockedCount + ".\n\nAún aparecen pausadas/deshabilitadas (" + r.stillBlocked.size + "):\n" +
+                            r.stillBlocked.joinToString("\n")
+                    )
+                }
             }
-            .setNegativeButton("Cancelar", null).show()
+        )
     }
 
     private fun openMode() {

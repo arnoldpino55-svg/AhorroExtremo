@@ -12,17 +12,35 @@ import android.telecom.TelecomManager
 class AppItem(val pkg: String, val label: String, val icon: Drawable?)
 
 object Apps {
-    /** Never frozen or force-stopped, whatever he chooses. */
+    /** Never frozen, suspended, or force-stopped, whatever he chooses. */
     val HARD_PROTECTED = setOf(
         ShellClient.SHIZUKU_PACKAGE, "com.android.systemui", "com.android.settings",
         "com.samsung.android.dialer", "com.android.phone", "com.android.server.telecom",
         "com.samsung.android.incallui", "com.google.android.dialer", "com.android.providers.telephony",
         "com.samsung.android.messaging", "com.google.android.apps.messaging",
-        "com.google.android.gms", "com.android.vending", "com.sec.android.app.launcher", "android"
+        "com.google.android.gms", "com.android.vending", "com.sec.android.app.launcher", "android",
+        "dev.arnold.ahorroextremo",
+        "com.whatsapp", "com.whatsapp.w4b",
+        "com.google.android.apps.photos",
+        "cl.bancoestado.android", "cl.bancoestado.be"
     )
+
+    /** Keywords for Chilean banks & essential finance apps protected by default. */
+    val PROTECTED_KEYWORDS = listOf(
+        "bancoestado", "santander", "bci", "bancochile", "scotiabank",
+        "itau", "tenpo", "mach", "mercadopago", "mercado"
+    )
+
+    fun matchesProtectedKeyword(pkg: String): Boolean {
+        val low = pkg.lowercase()
+        return PROTECTED_KEYWORDS.any { low.contains(it) }
+    }
 
     fun isSystem(ai: ApplicationInfo) =
         (ai.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+
+    fun isSuspended(ai: ApplicationInfo): Boolean =
+        (ai.flags and ApplicationInfo.FLAG_SUSPENDED) != 0
 
     fun defaultLauncher(c: Context): String? = runCatching {
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -39,15 +57,28 @@ object Apps {
 
     fun defaultSms(c: Context): String? = runCatching { Telephony.Sms.getDefaultSmsPackage(c) }.getOrNull()
 
-    /** Full protected set: hard list + this app + current keyboard, launcher, dialer and SMS app. */
+    /** Full protected set: hard list + this app + current keyboard/launcher/dialer/SMS + installed banks/essentials. */
     fun protectedSet(c: Context): Set<String> {
         val s = HashSet(HARD_PROTECTED)
         s += c.packageName
-        listOf(defaultLauncher(c), defaultKeyboard(c), defaultDialer(c), defaultSms(c)).forEach { if (!it.isNullOrBlank()) s += it }
+        listOf(defaultLauncher(c), defaultKeyboard(c), defaultDialer(c), defaultSms(c)).forEach {
+            if (!it.isNullOrBlank()) s += it
+        }
+        val installed = runCatching {
+            c.packageManager.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)
+        }.getOrDefault(emptyList())
+        for (ai in installed) {
+            if (matchesProtectedKeyword(ai.packageName)) s += ai.packageName
+        }
         return s
     }
 
-    /** User-installed apps (the only ones that may be frozen), sorted by name. */
+    fun isProtectedPackage(c: Context, pkg: String): Boolean {
+        if (pkg in HARD_PROTECTED || pkg == c.packageName || matchesProtectedKeyword(pkg)) return true
+        return pkg in protectedSet(c)
+    }
+
+    /** User-installed apps, sorted by name. */
     fun userApps(c: Context, withIcons: Boolean): List<AppItem> {
         val pm = c.packageManager
         val list = runCatching { pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS) }.getOrDefault(emptyList())

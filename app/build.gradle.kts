@@ -8,8 +8,8 @@ android {
         applicationId = "dev.arnold.ahorroextremo"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2-seguro"
     }
     buildFeatures { aidl = true }
     compileOptions {

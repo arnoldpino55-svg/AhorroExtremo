@@ -33,9 +33,9 @@ class Mp3WidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun svcPendingIntent(context: Context, action: String, reqCode: Int, foreground: Boolean): PendingIntent {
+        private fun svcPendingIntent(context: Context, action: String, reqCode: Int): PendingIntent {
             val intent = Intent(context, MusicService::class.java).setAction(action)
-            return if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 PendingIntent.getForegroundService(
                     context, reqCode, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -76,11 +76,11 @@ class Mp3WidgetProvider : AppWidgetProvider() {
             )
             rv.setOnClickPendingIntent(R.id.widget_title, openPi)
 
-            rv.setOnClickPendingIntent(R.id.widget_prev, svcPendingIntent(context, MusicService.ACTION_PREV, 201, true))
-            rv.setOnClickPendingIntent(R.id.widget_play, svcPendingIntent(context, MusicService.ACTION_TOGGLE, 202, true))
-            rv.setOnClickPendingIntent(R.id.widget_next, svcPendingIntent(context, MusicService.ACTION_NEXT, 203, true))
-            rv.setOnClickPendingIntent(R.id.widget_vol_down, svcPendingIntent(context, MusicService.ACTION_VOL_DOWN, 204, false))
-            rv.setOnClickPendingIntent(R.id.widget_vol_up, svcPendingIntent(context, MusicService.ACTION_VOL_UP, 205, false))
+            rv.setOnClickPendingIntent(R.id.widget_prev, svcPendingIntent(context, MusicService.ACTION_PREV, 201))
+            rv.setOnClickPendingIntent(R.id.widget_play, svcPendingIntent(context, MusicService.ACTION_TOGGLE, 202))
+            rv.setOnClickPendingIntent(R.id.widget_next, svcPendingIntent(context, MusicService.ACTION_NEXT, 203))
+            rv.setOnClickPendingIntent(R.id.widget_vol_down, svcPendingIntent(context, MusicService.ACTION_VOL_DOWN, 204))
+            rv.setOnClickPendingIntent(R.id.widget_vol_up, svcPendingIntent(context, MusicService.ACTION_VOL_UP, 205))
 
             return rv
         }

@@ -13,7 +13,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 
-/** Pure black screen while the mode is on: active apps, brightness, close all, exit. */
+/** Optional pure black screen while the mode is on: active apps, brightness, close all, back/exit. */
 class ModeActivity : BaseActivity() {
     private lateinit var appsBox: LinearLayout
     private lateinit var busyText: TextView
@@ -24,10 +24,14 @@ class ModeActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.setBackgroundColor(Color.BLACK)
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(24), dp(18), dp(24)); setBackgroundColor(Color.BLACK) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(24), dp(18), dp(24))
+            setBackgroundColor(Color.BLACK)
+        }
         setContentView(col)
 
-        col.addView(text("Modo ahorro extremo", 20f, Color.rgb(40, 150, 90), true))
+        col.addView(text("Pantalla negra · Ahorro Extremo", 20f, Color.rgb(40, 150, 90), true))
 
         brightText = text("", 14f, dim)
         col.addView(brightText)
@@ -63,8 +67,9 @@ class ModeActivity : BaseActivity() {
 
         busyText = text("", 14f, Color.rgb(200, 160, 0), true)
         col.addView(busyText)
-        col.addView(button("Cerrar todo lo abierto", Color.rgb(25, 25, 25), dim, 54) { askCloseAll() })
-        col.addView(button("Salir del modo", Color.rgb(25, 25, 25), Color.rgb(255, 150, 60), 60) { askExit() })
+        col.addView(button("Cerrar todo lo abierto", Color.rgb(25, 25, 25), dim, 50) { askCloseAll() })
+        col.addView(button("Volver a Ahorro Extremo", Color.rgb(30, 35, 45), Color.WHITE, 50) { finish() })
+        col.addView(button("Desactivar y restaurar todo", Color.rgb(40, 25, 10), Color.rgb(255, 165, 60), 56) { exitMode() })
     }
 
     override fun onResume() {
@@ -119,19 +124,16 @@ class ModeActivity : BaseActivity() {
         runWithShell("Cerrando apps…", action = { sh -> Engine.closeAll(applicationContext, sh, includeActive) }, after = { toast("Listo") })
     }
 
-    private fun askExit() {
-        AlertDialog.Builder(this).setTitle("¿Salir del modo ahorro?")
-            .setMessage("Se descongelan tus apps y todos los ajustes vuelven a como estaban.")
-            .setPositiveButton("Salir") { _, _ ->
-                runWithShell("Saliendo del modo… no cierres la app", action = { sh -> Engine.restoreAll(applicationContext, sh) }, after = {
-                    toast("Modo ahorro desactivado. Todo volvió a como estaba.")
-                    startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
-                    finish()
-                })
-            }
-            .setNegativeButton("Cancelar", null).show()
+    private fun exitMode() {
+        runWithShell("Desactivando y restaurando…", action = { sh -> Engine.restoreAll(applicationContext, sh) }, after = {
+            toast("Modo ahorro desactivado. Todo volvió a como estaba.")
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            finish()
+        })
     }
 
-    @Deprecated("Back stays on the mode screen")
-    override fun onBackPressed() { toast("Para salir usa \"Salir del modo\".") }
+    @Deprecated("Back returns to MainActivity")
+    override fun onBackPressed() {
+        finish()
+    }
 }
