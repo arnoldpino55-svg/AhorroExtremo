@@ -8,7 +8,10 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
-/** Quick Settings Tile in Samsung notification shade for 1-tap Ahorro ON/OFF. */
+/**
+ * Samsung Quick Settings Tile ("Ahorro extremo").
+ * 1 tap opens MainActivity directly into the Xiaomi activation (or deactivation) transition.
+ */
 class AhorroTileService : TileService() {
     companion object {
         fun requestUpdate(context: Context) {
@@ -25,34 +28,14 @@ class AhorroTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (ShellClient.status(this) != ShellClient.Status.READY) {
-            openMainActivity()
-            return
-        }
-        qsTile?.let { tile ->
-            tile.state = Tile.STATE_UNAVAILABLE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = "Aplicando…"
-            }
-            tile.updateTile()
-        }
-        AhorroActionService.start(applicationContext, AhorroActionService.ACTION_TOGGLE)
-    }
-
-    private fun updateTileState() {
-        val tile = qsTile ?: return
         val active = Prefs.modeActive(this)
-        tile.label = "Ahorro Extremo"
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (active) "Activo" else "Normal"
-        }
-        tile.updateTile()
-    }
-
-    private fun openMainActivity() {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            if (active) {
+                putExtra(MainActivity.EXTRA_AUTO_DEACTIVATE, true)
+            } else {
+                putExtra(MainActivity.EXTRA_AUTO_ACTIVATE, true)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
@@ -64,5 +47,16 @@ class AhorroTileService : TileService() {
             @Suppress("DEPRECATION")
             runCatching { startActivityAndCollapse(intent) }
         }
+    }
+
+    private fun updateTileState() {
+        val tile = qsTile ?: return
+        val active = Prefs.modeActive(this)
+        tile.label = "Ahorro extremo"
+        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = if (active) "Activo" else "Desactivado"
+        }
+        tile.updateTile()
     }
 }

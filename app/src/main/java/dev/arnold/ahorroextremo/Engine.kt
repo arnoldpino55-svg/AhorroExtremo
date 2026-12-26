@@ -25,9 +25,8 @@ class Sh(private val svc: IShellService, private val c: Context) {
         return R(code, out)
     }
 
-    /** settings get; null when the key does not exist or the command failed. */
     fun get(ns: String, key: String): String? {
-        val r = run("settings get " + ns + " " + key)
+        val r = run("settings get " + ns + " " + key, quiet = true)
         val v = r.out.lines().lastOrNull()?.trim().orEmpty()
         return if (r.ok && v.isNotEmpty() && v != "null") v else null
     }
@@ -42,7 +41,7 @@ data class UnlockReport(
 object Engine {
     class S(val ns: String, val key: String, val value: String?)
 
-    /** Settings saved on activation and restored on exit. value null = the brightness he chose. */
+    /** Settings saved on activation and restored on exit. value null = the brightness pref. */
     val SETTINGS = listOf(
         S("system", "peak_refresh_rate", "60.0"),
         S("system", "min_refresh_rate", "60.0"),
@@ -109,13 +108,12 @@ object Engine {
     }
 
     private fun nightMode(sh: Sh): String? {
-        val r = sh.run("cmd uimode night")
+        val r = sh.run("cmd uimode night", quiet = true)
         if (!r.ok) return null
         val v = r.out.substringAfter(":", "").trim().lowercase()
         return v.takeIf { it in setOf("yes", "no", "auto", "custom") }
     }
 
-    /** "on", "off" or "?" when dumpsys does not say. */
     private fun nfcState(sh: Sh): String {
         val r = sh.run("dumpsys nfc | grep -i -m 3 'mState'", quiet = true)
         val m = Regex("mState\\s*=\\s*(\\w+)", RegexOption.IGNORE_CASE).find(r.out) ?: return "?"
@@ -129,20 +127,30 @@ object Engine {
         return (sh.get("secure", "location_mode") ?: "0") != "0"
     }
 
-    private fun put(sh: Sh, s: S, v: String) = sh.run("settings put " + s.ns + " " + s.key + " " + q(v))
+    private fun put(sh: Sh, s: S, v: String) = sh.run("settings put " + s.ns + " " + s.key + " " + q(v), quiet = true)
 
     fun notifyExternalUi(c: Context) {
         runCatching { AhorroWidgetProvider.updateAll(c) }
         runCatching { AhorroTileService.requestUpdate(c) }
     }
 
-    fun activate(c: Context, sh: Sh) {
-        val strongFreeze = Prefs.freezeAppsEnabled(c)
-        log(c, if (strongFreeze) "=== ACTIVAR MODO (FUERTE: CONGELAR) ===" else "=== ACTIVAR MODO (SEGURO: SIN PLOMO) ===")
+    /**
+     * Step 1 (Xiaomi): Restringiendo actividades con consumo de energía.
+     * Saves original settings, activates system low_power, turns off BT/Location/NFC/Sync,
+     * and force-stops running non-protected, non-allowed user apps. NEVER uses pm suspend.
+     */
+    fun activateStep1PowerActivities(c: Context, sh: Sh?) {
+        log(c, "=== ACTIVAR MODO XIAOMI (SEGURO: SIN PLOMO) ===")
+        Prefs.setModeActive(c, true)
+        if (sh == null) {
+            runCatching { ContentResolver.setMasterSyncAutomatically(false) }
+            return
+        }
         var saved = Prefs.saved(c)
         if (!saved.optBoolean("_ok")) {
             saved = JSONObject()
             for (s in SETTINGS) saved.put(s.ns + ":" + s.key, sh.get(s.ns, s.key) ?: JSONObject.NULL)
+            saved.put("low_power", sh.get("global", "low_power") ?: JSONObject.NULL)
             saved.put("bt", sh.get("global", "bluetooth_on") == "1")
             saved.put("loc", locationOn(sh))
             saved.put("locmode", sh.get("secure", "location_mode") ?: JSONObject.NULL)
@@ -151,91 +159,147 @@ object Engine {
             saved.put("sync", runCatching { ContentResolver.getMasterSyncAutomatically() }.getOrDefault(false))
             saved.put("_ok", true)
             Prefs.setSaved(c, saved)
-            log(c, "Valores originales guardados: " + saved.toString())
-        } else {
-            log(c, "Ya había valores originales guardados de antes; se conservan esos.")
+            log(c, "Valores originales guardados.")
         }
-        Prefs.setModeActive(c, true)
 
-        // 1. Apply app power saving to chosen user apps
+        sh.run("settings put global low_power 1", quiet = true)
+        if (!sh.run("cmd bluetooth_manager disable", quiet = true).ok) sh.run("svc bluetooth disable", quiet = true)
+        if (!sh.run("cmd location set-location-enabled false", quiet = true).ok) sh.run("settings put secure location_mode 0", quiet = true)
+        sh.run("svc nfc disable", quiet = true)
+        runCatching { ContentResolver.setMasterSyncAutomatically(false) }
+
         val protected = Apps.protectedSet(c)
-        val pm = c.packageManager
-        for (pkg in Prefs.freeze(c)) {
-            if (!Apps.validPkg(pkg)) continue
-            if (pkg in protected) { log(c, "• " + pkg + " está protegida, no se toca"); continue }
-            val ai = runCatching { pm.getApplicationInfo(pkg, PackageManager.MATCH_DISABLED_COMPONENTS) }.getOrNull()
-            if (ai == null) { log(c, "• " + pkg + " ya no está instalada"); continue }
-            if (Apps.isSystem(ai)) { log(c, "• " + pkg + " es del sistema, no se toca"); continue }
-            if (strongFreeze) {
-                Prefs.addEverFrozen(c, pkg)
-                val r = sh.run("pm disable-user --user 0 " + pkg)
-                if (!(r.ok && r.out.contains("disabled", ignoreCase = true))) {
-                    log(c, "  disable-user no funcionó; se intenta pausar (suspend)")
-                    sh.run("pm suspend --user 0 " + pkg)
-                }
-                sh.run("am force-stop " + pkg)
-            } else {
-                // Safe default: force-stop + restrict background without disabling or suspending icons
-                sh.run("am force-stop " + pkg)
-                sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND ignore")
-                sh.run("am set-standby-bucket " + pkg + " restricted")
-                Prefs.addRestrictedByMode(c, pkg)
-            }
-        }
-
-        // 2. Settings
-        val b = Prefs.brightness(c).toString()
-        for (s in SETTINGS) put(sh, s, s.value ?: b)
-        sh.run("cmd uimode night yes")
-
-        // 3. Radios (never mobile data, WiFi or calls)
-        if (!sh.run("cmd bluetooth_manager disable").ok) sh.run("svc bluetooth disable")
-        if (!sh.run("cmd location set-location-enabled false").ok) sh.run("settings put secure location_mode 0")
-        sh.run("svc nfc disable")
-        runCatching { ContentResolver.setMasterSyncAutomatically(false); log(c, "✓ sincronización automática apagada") }
-            .onFailure { log(c, "✗ sincronización: " + it) }
-        log(c, "=== MODO ACTIVO ===")
-        notifyExternalUi(c)
-    }
-
-    fun unfreezeAll(c: Context, sh: Sh) {
-        val list = HashSet(Prefs.everFrozen(c))
-        // Also pick up any user apps currently disabled or suspended even if prefs were reset on reinstall
         val userPkgs = listPackages(sh, "-3")
-        val disabledNow = listPackages(sh, "-d").intersect(userPkgs)
-        val suspendedNow = suspendedFromPm(c).intersect(userPkgs)
-        list.addAll(disabledNow)
-        list.addAll(suspendedNow)
-
-        if (list.isEmpty()) {
-            log(c, "No hay apps congeladas o pausadas.")
-            return
+        val running = sh.run("ps -A -o NAME", quiet = true).out.lines()
+            .map { it.trim().substringBefore(':') }
+            .filter { it.contains('.') }
+            .toSet()
+        val toStop = running.intersect(userPkgs).filter { it !in protected && Apps.validPkg(it) }
+        for (chunk in toStop.chunked(15)) {
+            val args = chunk.joinToString(" ")
+            sh.run("for p in " + args + "; do am force-stop \"$p\" >/dev/null 2>&1; done", quiet = true)
         }
-        for (pkg in list) {
-            if (!Apps.validPkg(pkg)) { Prefs.removeEverFrozen(c, pkg); continue }
-            var e = sh.run("pm enable --user 0 " + pkg)
-            if (!e.ok) e = sh.run("pm enable --user 0 " + pkg)
-            var u = sh.run("pm unsuspend --user 0 " + pkg)
-            if (!u.ok) u = sh.run("pm unsuspend --user 0 " + pkg)
-            sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow", quiet = true)
-            sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
-            val installed = sh.run("pm path " + pkg, quiet = true).ok
-            if ((e.ok && u.ok) || !installed) Prefs.removeEverFrozen(c, pkg)
-        }
-        val left = Prefs.everFrozen(c)
-        if (left.isNotEmpty()) log(c, "Quedaron sin descongelar: " + left.joinToString())
+        sh.run("am kill-all", quiet = true)
+        log(c, "Paso 1 listo: " + toStop.size + " apps en ejecución cerradas.")
     }
 
     /**
-     * Emergency unlock for all grey (suspended/disabled) user apps.
-     * Works even after reinstalling the APK (does NOT depend on saved Prefs/ZzzPrefs).
+     * Step 2 (Xiaomi): Restringir actividad en segundo plano.
+     * Uses ONLY reversible appops RUN_IN_BACKGROUND ignore + standby-bucket restricted.
+     * NEVER calls pm suspend or pm disable-user so icons NEVER turn grey (plomo).
+     */
+    fun activateStep2Background(c: Context, sh: Sh?) {
+        if (sh == null) return
+        val protected = Apps.protectedSet(c)
+        val userPkgs = listPackages(sh, "-3")
+        val targets = userPkgs.filter { it !in protected && Apps.validPkg(it) }
+        for (pkg in targets) {
+            Prefs.addRestrictedByMode(c, pkg)
+        }
+        for (chunk in targets.chunked(20)) {
+            val args = chunk.joinToString(" ")
+            sh.run(
+                "for p in " + args + "; do " +
+                    "cmd appops set \"$p\" RUN_IN_BACKGROUND ignore >/dev/null 2>&1; " +
+                    "am set-standby-bucket \"$p\" restricted >/dev/null 2>&1; " +
+                "done",
+                quiet = true
+            )
+        }
+        log(c, "Paso 2 listo: " + targets.size + " apps restringidas en segundo plano (sin plomo).")
+    }
+
+    /**
+     * Step 3 (Xiaomi): Reduciendo brillo de la pantalla (plus 60Hz, animations off, 15s timeout, AOD off).
+     */
+    fun activateStep3Brightness(c: Context, sh: Sh?) {
+        if (sh == null) return
+        val b = Prefs.brightness(c).toString()
+        for (s in SETTINGS) put(sh, s, s.value ?: b)
+        log(c, "Paso 3 listo: brillo reducido a " + b + " y pantalla optimizada.")
+    }
+
+    /**
+     * Step 4 (Xiaomi): Cambiando al Modo oscuro.
+     */
+    fun activateStep4DarkMode(c: Context, sh: Sh?) {
+        sh?.run("cmd uimode night yes", quiet = true)
+        log(c, "Paso 4 listo: Modo oscuro AMOLED activo.")
+        notifyExternalUi(c)
+    }
+
+    /** Full 4-step activation for background services (Tile/Widget). */
+    fun activate(c: Context, sh: Sh) {
+        activateStep1PowerActivities(c, sh)
+        activateStep2Background(c, sh)
+        activateStep3Brightness(c, sh)
+        activateStep4DarkMode(c, sh)
+    }
+
+    fun restoreAll(c: Context, sh: Sh?) {
+        log(c, "=== DESACTIVAR MODO XIAOMI Y RESTAURAR ===")
+        if (sh != null) {
+            val restricted = Prefs.restrictedByMode(c).filter { Apps.validPkg(it) }
+            for (chunk in restricted.chunked(20)) {
+                val args = chunk.joinToString(" ")
+                sh.run(
+                    "for p in " + args + "; do " +
+                        "cmd appops set \"$p\" RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                        "am set-standby-bucket \"$p\" active >/dev/null 2>&1; " +
+                    "done",
+                    quiet = true
+                )
+            }
+            Prefs.clearRestrictedByMode(c)
+
+            val saved = Prefs.saved(c)
+            if (saved.optBoolean("_ok")) {
+                val lp = if (saved.isNull("low_power")) "0" else saved.optString("low_power", "0")
+                sh.run("settings put global low_power " + q(lp), quiet = true)
+
+                for (s in SETTINGS) {
+                    val k = s.ns + ":" + s.key
+                    if (!saved.has(k) || saved.isNull(k)) {
+                        sh.run("settings delete " + s.ns + " " + s.key, quiet = true)
+                    } else {
+                        put(sh, s, saved.optString(k))
+                    }
+                }
+                val night = if (saved.isNull("night")) null else saved.optString("night", "")
+                if (!night.isNullOrEmpty()) sh.run("cmd uimode night " + night, quiet = true)
+                if (saved.optBoolean("bt")) {
+                    if (!sh.run("cmd bluetooth_manager enable", quiet = true).ok) sh.run("svc bluetooth enable", quiet = true)
+                }
+                if (saved.optBoolean("loc")) {
+                    if (!sh.run("cmd location set-location-enabled true", quiet = true).ok) {
+                        val mode = if (saved.isNull("locmode")) "3" else saved.optString("locmode", "3")
+                        sh.run("settings put secure location_mode " + q(mode), quiet = true)
+                    }
+                }
+                val nfc = saved.optString("nfc", "?")
+                if (nfc == "on" || nfc == "?") sh.run("svc nfc enable", quiet = true)
+                if (saved.optBoolean("sync")) {
+                    runCatching { ContentResolver.setMasterSyncAutomatically(true) }
+                }
+                Prefs.setSaved(c, null)
+                log(c, "Ajustes del sistema restaurados.")
+            }
+        } else {
+            runCatching { ContentResolver.setMasterSyncAutomatically(true) }
+        }
+        Prefs.setModeActive(c, false)
+        log(c, "=== MODO DESACTIVADO ===")
+        notifyExternalUi(c)
+    }
+
+    /**
+     * Emergency rescue for any grey (suspended/disabled) user apps left from older versions.
      * Never enables disabled system apps.
      */
     fun unlockAllGreyApps(c: Context, sh: Sh): UnlockReport {
         log(c, "=== DESBLOQUEAR APPS EN PLOMO (TODAS) ===")
         val userPkgs = listPackages(sh, "-3")
-        val disabledBefore = listPackages(sh, "-d")
-        val disabledUserBefore = disabledBefore.intersect(userPkgs)
+        val disabledUserBefore = listPackages(sh, "-d").intersect(userPkgs)
         val suspendedBeforePm = suspendedFromPm(c)
         val disabledBeforePm = disabledUserFromPm(c)
 
@@ -245,7 +309,6 @@ object Engine {
         val zzzRest = ZzzPrefs.restricted(c)
         val zzzHib = ZzzPrefs.hibernated(c)
 
-        // Only user (-3) packages + packages explicitly recorded by this app
         val targets = LinkedHashSet<String>().apply {
             addAll(userPkgs)
             addAll(everFrozen)
@@ -260,9 +323,6 @@ object Engine {
                 it in everFrozen || it in zzzSusp
         }.toSet()
 
-        log(c, "Escaneadas: " + targets.size + " apps de usuario (" + knownBlocked.size + " detectadas en plomo/registradas)")
-
-        // 1. Individually enable + unsuspend every detected/recorded app with retry
         for (pkg in knownBlocked) {
             var e = sh.run("pm enable --user 0 " + pkg)
             if (!e.ok) e = sh.run("pm enable --user 0 " + pkg)
@@ -270,14 +330,12 @@ object Engine {
             if (!u.ok) u = sh.run("pm unsuspend --user 0 " + pkg)
         }
 
-        // 2. Sweep pm unsuspend across all remaining user (-3) apps in fast batches
         val remaining = (targets - knownBlocked).toList()
         for (chunk in remaining.chunked(20)) {
             val args = chunk.joinToString(" ")
-            sh.run("for p in " + args + "; do pm unsuspend --user 0 \"\$p\" >/dev/null 2>&1; done", quiet = true)
+            sh.run("for p in " + args + "; do pm unsuspend --user 0 \"$p\" >/dev/null 2>&1; done", quiet = true)
         }
 
-        // 3. Restore background permissions & standby bucket on all touched/known apps
         val toRestoreBg = HashSet<String>().apply {
             addAll(knownBlocked)
             addAll(modeRest)
@@ -289,110 +347,16 @@ object Engine {
             sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
         }
 
-        // 4. Re-verify real Android state
-        val disabledAfter = listPackages(sh, "-d").intersect(targets)
-        val suspendedAfter = suspendedFromPm(c).intersect(targets)
+        Prefs.clearEverFrozen(c)
+        Prefs.clearRestrictedByMode(c)
+        ZzzPrefs.clearAll(c)
+
+        val disabledAfter = listPackages(sh, "-d").intersect(userPkgs)
+        val suspendedAfter = suspendedFromPm(c).intersect(userPkgs)
         val stillBlocked = (disabledAfter + suspendedAfter).sorted()
-        val stillBlockedSet = stillBlocked.toSet()
-
-        // 5. Clean prefs ONLY for packages confirmed unlocked (or uninstalled)
-        val newEver = HashSet(everFrozen)
-        val newModeRest = HashSet(modeRest)
-        val newZzzSusp = HashSet(zzzSusp)
-        val newZzzRest = HashSet(zzzRest)
-        val newZzzHib = HashSet(zzzHib)
-
-        for (pkg in (everFrozen + modeRest + zzzSusp + zzzRest + zzzHib)) {
-            val installed = pkg in userPkgs || sh.run("pm path " + pkg, quiet = true).ok
-            if (pkg !in stillBlockedSet || !installed) {
-                newEver -= pkg
-                newModeRest -= pkg
-                newZzzSusp -= pkg
-                newZzzRest -= pkg
-                newZzzHib -= pkg
-            }
-        }
-        everFrozen.forEach { if (it !in newEver) Prefs.removeEverFrozen(c, it) }
-        modeRest.forEach { if (it !in newModeRest) Prefs.removeRestrictedByMode(c, it) }
-        ZzzPrefs.setSuspended(c, newZzzSusp)
-        ZzzPrefs.setRestricted(c, newZzzRest)
-        ZzzPrefs.setHibernated(c, newZzzHib)
-
-        val unlockedCount = knownBlocked.count { it !in stillBlockedSet }
-        log(c, "Desbloqueo completado: " + unlockedCount + " restauradas, " + stillBlocked.size + " siguen bloqueadas.")
-        if (stillBlocked.isNotEmpty()) {
-            log(c, "Siguen bloqueadas: " + stillBlocked.joinToString())
-        }
+        val unlockedCount = (knownBlocked.size - stillBlocked.size).coerceAtLeast(0)
+        log(c, "Desbloqueo completado. Desbloqueadas: " + unlockedCount + ", bloqueadas restantes: " + stillBlocked.size)
         notifyExternalUi(c)
         return UnlockReport(unlockedCount, stillBlocked, targets.size)
-    }
-
-    fun restoreAll(c: Context, sh: Sh) {
-        log(c, "=== RESTAURAR ===")
-        unfreezeAll(c, sh)
-
-        // Restore background restrictions applied by Safe Mode
-        val modeRest = Prefs.restrictedByMode(c)
-        for (pkg in modeRest) {
-            if (!Apps.validPkg(pkg)) { Prefs.removeRestrictedByMode(c, pkg); continue }
-            val a = sh.run("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow", quiet = true)
-            val b = sh.run("am set-standby-bucket " + pkg + " active", quiet = true)
-            val installed = sh.run("pm path " + pkg, quiet = true).ok
-            if ((a.ok && b.ok) || !installed) Prefs.removeRestrictedByMode(c, pkg)
-        }
-
-        val saved = Prefs.saved(c)
-        if (saved.optBoolean("_ok")) {
-            for (s in SETTINGS) {
-                val k = s.ns + ":" + s.key
-                if (!saved.has(k)) continue
-                if (saved.isNull(k)) sh.run("settings delete " + s.ns + " " + s.key)
-                else put(sh, s, saved.getString(k))
-            }
-            if (!saved.isNull("night")) sh.run("cmd uimode night " + saved.optString("night", "no"))
-            if (saved.optBoolean("bt")) { if (!sh.run("cmd bluetooth_manager enable").ok) sh.run("svc bluetooth enable") }
-            if (saved.optBoolean("loc")) {
-                if (!sh.run("cmd location set-location-enabled true").ok) {
-                    val mode = if (saved.isNull("locmode")) "3" else saved.optString("locmode", "3")
-                    sh.run("settings put secure location_mode " + q(mode))
-                }
-            }
-            val nfc = saved.optString("nfc", "?")
-            if (nfc == "on" || nfc == "?") sh.run("svc nfc enable")
-            if (saved.optBoolean("sync")) runCatching { ContentResolver.setMasterSyncAutomatically(true); log(c, "✓ sincronización automática encendida") }
-                .onFailure { log(c, "✗ sincronización: " + it) }
-            Prefs.setSaved(c, null)
-            log(c, "Ajustes devueltos a como estaban.")
-        } else {
-            log(c, "No había ajustes guardados que devolver.")
-        }
-        Prefs.setModeActive(c, false)
-        log(c, "=== LISTO ===")
-        notifyExternalUi(c)
-    }
-
-    /** Force-stops running user apps (not protected; active ones only if includeActive) and kills background processes. */
-    fun closeAll(c: Context, sh: Sh, includeActive: Boolean) {
-        log(c, "=== CERRAR TODO ===")
-        if (includeActive) {
-            val protected = Apps.protectedSet(c)
-            val running = sh.run("ps -A -o NAME", quiet = true).out.lines()
-                .map { it.trim().substringBefore(':') }.filter { it.contains('.') }.toSet()
-            val third = sh.run("pm list packages -3", quiet = true).out.lines()
-                .map { it.trim().removePrefix("package:") }.filter { it.isNotEmpty() }.toSet()
-            var n = 0
-            for (pkg in running.intersect(third)) {
-                if (pkg in protected || !Apps.validPkg(pkg)) continue
-                sh.run("am force-stop " + pkg); n++
-            }
-            log(c, "Apps cerradas: " + n)
-        }
-        sh.run("am kill-all")
-    }
-
-    fun setBrightness(c: Context, sh: Sh, v: Int) {
-        Prefs.setBrightness(c, v)
-        sh.run("settings put system screen_brightness_mode 0", quiet = true)
-        sh.run("settings put system screen_brightness " + v.coerceIn(1, 255), quiet = true)
     }
 }

@@ -12,12 +12,13 @@ import android.telecom.TelecomManager
 class AppItem(val pkg: String, val label: String, val icon: Drawable?)
 
 object Apps {
-    /** Never frozen, suspended, or force-stopped, whatever he chooses. */
+    /** Never frozen, suspended, restricted, or force-stopped. */
     val HARD_PROTECTED = setOf(
         ShellClient.SHIZUKU_PACKAGE, "com.android.systemui", "com.android.settings",
         "com.samsung.android.dialer", "com.android.phone", "com.android.server.telecom",
         "com.samsung.android.incallui", "com.google.android.dialer", "com.android.providers.telephony",
         "com.samsung.android.messaging", "com.google.android.apps.messaging",
+        "com.samsung.android.app.contacts", "com.android.contacts", "com.google.android.contacts",
         "com.google.android.gms", "com.android.vending", "com.sec.android.app.launcher", "android",
         "dev.arnold.ahorroextremo",
         "com.whatsapp", "com.whatsapp.w4b",
@@ -57,10 +58,11 @@ object Apps {
 
     fun defaultSms(c: Context): String? = runCatching { Telephony.Sms.getDefaultSmsPackage(c) }.getOrNull()
 
-    /** Full protected set: hard list + this app + current keyboard/launcher/dialer/SMS + installed banks/essentials. */
+    /** Full protected set: hard list + this app + keyboard/launcher/dialer/SMS + banks + user's 6 allowed apps. */
     fun protectedSet(c: Context): Set<String> {
         val s = HashSet(HARD_PROTECTED)
         s += c.packageName
+        s.addAll(Prefs.homeSlots(c))
         listOf(defaultLauncher(c), defaultKeyboard(c), defaultDialer(c), defaultSms(c)).forEach {
             if (!it.isNullOrBlank()) s += it
         }
@@ -90,26 +92,31 @@ object Apps {
             .sortedBy { it.label.lowercase() }
     }
 
-    /** Apps shown on the black mode screen: his active apps plus phone and messages. */
-    fun modeApps(c: Context): List<AppItem> {
+    /** All launchable installed apps (including Phone, Messages, Contacts, WhatsApp, Clock, etc.) for the "+ Añadir" picker. */
+    fun launchableApps(c: Context, withIcons: Boolean): List<AppItem> {
         val pm = c.packageManager
-        val freeze = Prefs.freeze(c)
-        val out = ArrayList<AppItem>()
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
         val seen = HashSet<String>()
-        fun add(pkg: String?) {
-            if (pkg.isNullOrBlank() || pkg == c.packageName || !seen.add(pkg)) return
-            if (pm.getLaunchIntentForPackage(pkg) == null) return
-            val ai = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return
-            out += AppItem(pkg, runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(pkg),
-                runCatching { pm.getApplicationIcon(ai) }.getOrNull())
+        val out = ArrayList<AppItem>(resolved.size)
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == c.packageName || !seen.add(pkg)) continue
+            val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
+            val icon = if (withIcons) runCatching { ri.loadIcon(pm) }.getOrNull() else null
+            out += AppItem(pkg, label, icon)
         }
-        add(defaultDialer(c) ?: "com.samsung.android.dialer")
-        add(defaultSms(c) ?: "com.samsung.android.messaging")
-        val users = userApps(c, false).filter { it.pkg !in freeze && it.pkg != ShellClient.SHIZUKU_PACKAGE }
-        users.forEach { add(it.pkg) }
-        return out
+        return out.sortedBy { it.label.lowercase() }
     }
 
-    private val PKG = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
+    fun loadAppItem(c: Context, pkg: String): AppItem? {
+        val pm = c.packageManager
+        val ai = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return null
+        val label = runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(pkg)
+        val icon = runCatching { pm.getApplicationIcon(ai) }.getOrNull()
+        return AppItem(pkg, label, icon)
+    }
+
+    private val PKG = Regex("^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$")
     fun validPkg(pkg: String) = PKG.matches(pkg)
 }

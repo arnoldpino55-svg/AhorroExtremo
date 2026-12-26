@@ -9,6 +9,7 @@ import java.text.Normalizer
 class Mp3Track(
     val id: Long,
     val title: String,
+    val artist: String,
     val uri: Uri,
     val durationMs: Long,
     val sortKey: String,
@@ -30,6 +31,11 @@ object Mp3Prefs {
         p(c).edit().putString("lastTitle", v).apply()
     }
 
+    fun lastArtist(c: Context): String = p(c).getString("lastArtist", "") ?: ""
+    fun setLastArtist(c: Context, v: String) {
+        p(c).edit().putString("lastArtist", v).apply()
+    }
+
     fun lastPositionMs(c: Context): Int = p(c).getInt("lastPos", 0).coerceAtLeast(0)
     fun setLastPositionMs(c: Context, v: Int) {
         p(c).edit().putInt("lastPos", v.coerceAtLeast(0)).apply()
@@ -49,6 +55,15 @@ object Mp3Prefs {
     fun setBoostPercent(c: Context, v: Int) {
         p(c).edit().putInt("boost", v.coerceIn(100, 150)).apply()
     }
+
+    fun favorites(c: Context): Set<String> = HashSet(p(c).getStringSet("favorites", emptySet()) ?: emptySet())
+    fun isFavorite(c: Context, uri: String): Boolean = uri in favorites(c)
+    fun toggleFavorite(c: Context, uri: String): Boolean {
+        val s = favorites(c)
+        val nowFav = if (uri in s) { s -= uri; false } else { s += uri; true }
+        p(c).edit().putStringSet("favorites", s).apply()
+        return nowFav
+    }
 }
 
 object Mp3Repository {
@@ -64,16 +79,27 @@ object Mp3Repository {
         return if (ch in 'A'..'Z') ch else '#'
     }
 
+    fun formatTime(ms: Int): String {
+        val totalSec = (ms / 1000).coerceAtLeast(0)
+        val min = totalSec / 60
+        val sec = totalSec % 60
+        return String.format("%d:%02d", min, sec)
+    }
+
+    /** Automatically scans all MP3 and music audio files on the device via MediaStore. */
     fun loadAll(context: Context): List<Mp3Track> {
         val out = ArrayList<Mp3Track>()
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
             MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.MIME_TYPE
+            MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.IS_MUSIC
         )
-        val selection = "${MediaStore.Audio.Media.MIME_TYPE} = ? OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ?"
+        val selection =
+            "${MediaStore.Audio.Media.MIME_TYPE} = ? OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ? OR ${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val selectionArgs = arrayOf("audio/mpeg", "%.mp3")
 
         runCatching {
@@ -87,25 +113,33 @@ object Mp3Repository {
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                 val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
                 val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
                 val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
 
                 while (cursor.moveToNext()) {
                     val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: "" else ""
                     val disp = if (nameCol >= 0) cursor.getString(nameCol) ?: "" else ""
-                    if (!disp.endsWith(".mp3", ignoreCase = true) && !mime.equals("audio/mpeg", ignoreCase = true)) {
-                        continue
-                    }
+                    val dur = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+                    val isMp3 = disp.endsWith(".mp3", ignoreCase = true) || mime.equals("audio/mpeg", ignoreCase = true)
+                    if (!isMp3 && dur in 1L..4999L) continue
+
                     val id = cursor.getLong(idCol)
+                    val metaTitle = if (titleCol >= 0) cursor.getString(titleCol)?.trim().orEmpty() else ""
                     val rawTitle = when {
+                        metaTitle.isNotBlank() && !metaTitle.equals("<unknown>", ignoreCase = true) -> metaTitle
                         disp.isNotBlank() -> disp.substringBeforeLast('.')
-                        titleCol >= 0 -> cursor.getString(titleCol) ?: "Audio"
                         else -> "Audio"
                     }
-                    val dur = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+                    val metaArtist = if (artistCol >= 0) cursor.getString(artistCol)?.trim().orEmpty() else ""
+                    val cleanArtist = if (metaArtist.isBlank() || metaArtist.equals("<unknown>", ignoreCase = true)) {
+                        "Biblioteca local"
+                    } else {
+                        metaArtist
+                    }
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
                     val sk = normalize(rawTitle)
-                    out += Mp3Track(id, rawTitle, uri, dur, sk, sectionOf(sk))
+                    out += Mp3Track(id, rawTitle, cleanArtist, uri, dur, sk, sectionOf(sk))
                 }
             }
         }
@@ -120,7 +154,14 @@ object Mp3State {
     @Volatile var durationMs: Int = 0
     @Volatile var positionMs: Int = 0
     @Volatile var currentTitle: String = ""
+    @Volatile var currentArtist: String = ""
     @Volatile var boostPercent: Int = 100
+
+    fun currentTrack(): Mp3Track? {
+        val q = queue
+        val i = index
+        return if (i in q.indices) q[i] else null
+    }
 
     private val listeners = ArrayList<() -> Unit>()
 

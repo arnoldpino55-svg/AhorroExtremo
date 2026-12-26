@@ -3,7 +3,7 @@
     <string name="app_name">Ahorro Extremo</string>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#000000</item>
-        <item name="android:colorAccent">#3DDC84</item>
+        <item name="android:colorAccent">#2979FF</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
     </style>

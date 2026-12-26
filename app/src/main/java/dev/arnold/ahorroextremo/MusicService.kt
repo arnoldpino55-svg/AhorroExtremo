@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.audiofx.LoudnessEnhancer
@@ -21,7 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.widget.Toast
 
-/** Lightweight foreground MP3 service with MediaSession, MediaStyle notification, volume actions, and LoudnessEnhancer. */
+/** Lightweight foreground MP3 service with MediaSession, AudioFocus, MediaStyle notification, and LoudnessEnhancer. */
 class MusicService : Service() {
     companion object {
         const val CHANNEL_ID = "mp3_playback"
@@ -57,8 +58,23 @@ class MusicService : Service() {
     private var enhancer: LoudnessEnhancer? = null
     private lateinit var mediaSession: MediaSession
     private lateinit var audioManager: AudioManager
+    private var focusRequest: AudioFocusRequest? = null
     private val main = Handler(Looper.getMainLooper())
     private var inForeground = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (Mp3State.isPlaying) pausePlayback()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                runCatching { player?.setVolume(0.25f, 0.25f) }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                runCatching { player?.setVolume(1.0f, 1.0f) }
+            }
+        }
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -109,98 +125,145 @@ class MusicService : Service() {
             ACTION_NEXT -> playNext()
             ACTION_VOL_DOWN -> {
                 audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-                updateNotificationAndWidget()
+                updateUiAndNotification()
             }
             ACTION_VOL_UP -> {
                 audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-                updateNotificationAndWidget()
+                updateUiAndNotification()
             }
             ACTION_SEEK -> {
-                val pos = intent.getIntExtra(EXTRA_POSITION, 0)
-                seekTo(pos)
+                seekTo(intent.getIntExtra(EXTRA_POSITION, 0))
             }
             ACTION_BOOST -> {
-                val boost = intent.getIntExtra(EXTRA_BOOST, 100).coerceIn(100, 150)
-                Mp3State.boostPercent = boost
-                Mp3Prefs.setBoostPercent(this, boost)
+                val pct = intent.getIntExtra(EXTRA_BOOST, 100).coerceIn(100, 150)
+                Mp3State.boostPercent = pct
+                Mp3Prefs.setBoostPercent(this, pct)
                 applyBoost()
                 Mp3State.notifyChanged()
             }
             ACTION_STOP -> stopPlayback()
-            else -> updateNotificationAndWidget()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         main.removeCallbacks(ticker)
+        abandonFocus()
         releasePlayer()
-        runCatching {
-            mediaSession.isActive = false
-            mediaSession.release()
-        }
+        runCatching { mediaSession.isActive = false; mediaSession.release() }
         super.onDestroy()
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Reproductor MP3",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            nm.createNotificationChannel(ch)
-        }
+    private fun requestFocus(): Boolean {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+        focusRequest = req
+        return audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
-    private fun ensureForeground() {
-        val notif = buildNotification()
-        if (!inForeground) {
-            inForeground = true
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                } else {
-                    startForeground(NOTIF_ID, notif)
-                }
-            }
+    private fun abandonFocus() {
+        focusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+        focusRequest = null
+    }
+
+    private fun ensureQueue(): Boolean {
+        if (Mp3State.queue.isEmpty()) {
+            Mp3State.queue = Mp3Repository.loadAll(this)
         }
+        return Mp3State.queue.isNotEmpty()
     }
 
     private fun resumeOrStart() {
         val p = player
-        if (p != null) {
-            runCatching {
-                p.start()
+        if (p != null && Mp3State.index in Mp3State.queue.indices) {
+            if (requestFocus()) {
+                runCatching { p.start() }
                 Mp3State.isPlaying = true
-                updatePlaybackState()
-                updateNotificationAndWidget()
-                main.removeCallbacks(ticker)
-                main.post(ticker)
-                Mp3State.notifyChanged()
+                startTicker()
+                updateUiAndNotification()
             }
             return
         }
-        if (Mp3State.queue.isEmpty()) {
-            val loaded = Mp3Repository.loadAll(this)
-            Mp3State.queue = loaded
-            val lastUri = Mp3Prefs.lastUri(this)
-            val foundIdx = if (lastUri != null) loaded.indexOfFirst { it.uri.toString() == lastUri } else -1
-            if (foundIdx >= 0) {
-                playIndex(foundIdx, Mp3Prefs.lastPositionMs(this))
-                return
-            }
+        if (!ensureQueue()) {
+            Toast.makeText(this, "No se encontraron archivos MP3 en el celular.", Toast.LENGTH_SHORT).show()
+            updateUiAndNotification()
+            return
         }
-        if (Mp3State.queue.isNotEmpty()) {
-            val idx = if (Mp3State.index in Mp3State.queue.indices) Mp3State.index else 0
-            playIndex(idx, 0)
-        } else {
-            Toast.makeText(this, "No se encontraron archivos .mp3", Toast.LENGTH_SHORT).show()
-            stopPlayback()
+        val lastUri = Mp3Prefs.lastUri(this)
+        val idx = if (lastUri != null) {
+            Mp3State.queue.indexOfFirst { it.uri.toString() == lastUri }.takeIf { it >= 0 } ?: 0
+        } else 0
+        val pos = if (lastUri != null && Mp3State.queue[idx].uri.toString() == lastUri) {
+            Mp3Prefs.lastPositionMs(this)
+        } else 0
+        playIndex(idx, pos)
+    }
+
+    private fun playIndex(idx: Int, seekMs: Int) {
+        if (!ensureQueue()) {
+            Toast.makeText(this, "No se encontraron archivos MP3.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val q = Mp3State.queue
+        val safeIdx = ((idx % q.size) + q.size) % q.size
+        val track = q[safeIdx]
+
+        releasePlayer()
+        if (!requestFocus()) return
+
+        val mp = MediaPlayer()
+        try {
+            mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setDataSource(applicationContext, track.uri)
+            mp.prepare()
+            if (seekMs > 0 && seekMs < mp.duration) {
+                mp.seekTo(seekMs)
+            }
+            mp.setOnCompletionListener {
+                if (Mp3Prefs.repeat(this)) {
+                    playIndex(Mp3State.index, 0)
+                } else {
+                    playNext()
+                }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                Mp3State.isPlaying = false
+                updateUiAndNotification()
+                true
+            }
+            player = mp
+            Mp3State.index = safeIdx
+            Mp3State.currentTitle = track.title
+            Mp3State.currentArtist = track.artist
+            Mp3State.durationMs = mp.duration.coerceAtLeast(track.durationMs.toInt())
+            Mp3State.positionMs = seekMs.coerceAtLeast(0)
+            Mp3Prefs.setLastUri(this, track.uri.toString())
+            Mp3Prefs.setLastTitle(this, track.title)
+            Mp3Prefs.setLastArtist(this, track.artist)
+            Mp3Prefs.setLastPositionMs(this, Mp3State.positionMs)
+
+            applyBoost()
+            mp.start()
+            Mp3State.isPlaying = true
+            startTicker()
+            updateUiAndNotification()
+        } catch (t: Throwable) {
+            releasePlayer()
+            Mp3State.isPlaying = false
+            Toast.makeText(this, "No se pudo reproducir: " + track.title, Toast.LENGTH_SHORT).show()
+            updateUiAndNotification()
         }
     }
 
@@ -214,203 +277,158 @@ class MusicService : Service() {
         }
         Mp3State.isPlaying = false
         main.removeCallbacks(ticker)
-        updatePlaybackState()
-        updateNotificationAndWidget()
-        Mp3State.notifyChanged()
-    }
-
-    private fun stopPlayback() {
-        Mp3State.isPlaying = false
-        main.removeCallbacks(ticker)
-        releasePlayer()
-        updatePlaybackState()
-        Mp3WidgetProvider.updateAll(this)
-        Mp3State.notifyChanged()
-        if (inForeground) {
-            inForeground = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        }
-        stopSelf()
+        updateUiAndNotification()
     }
 
     private fun playNext() {
+        if (!ensureQueue()) return
         val q = Mp3State.queue
-        if (q.isEmpty()) return
         val nextIdx = if (Mp3Prefs.shuffle(this) && q.size > 1) {
-            var candidate = (q.indices).random()
-            if (candidate == Mp3State.index) candidate = (candidate + 1) % q.size
-            candidate
+            var r = (q.indices).random()
+            if (r == Mp3State.index) r = (r + 1) % q.size
+            r
         } else {
-            (Mp3State.index + 1) % q.size
+            if (Mp3State.index < 0) 0 else (Mp3State.index + 1) % q.size
         }
         playIndex(nextIdx, 0)
     }
 
     private fun playPrev() {
-        val q = Mp3State.queue
-        if (q.isEmpty()) return
+        if (!ensureQueue()) return
         val p = player
         if (p != null && runCatching { p.currentPosition }.getOrDefault(0) > 3500) {
             seekTo(0)
             return
         }
-        val prevIdx = if (Mp3State.index <= 0) q.lastIndex else Mp3State.index - 1
+        val q = Mp3State.queue
+        val prevIdx = if (Mp3State.index <= 0) q.size - 1 else Mp3State.index - 1
         playIndex(prevIdx, 0)
     }
 
-    private fun seekTo(posMs: Int) {
+    private fun seekTo(ms: Int) {
         val p = player ?: return
-        runCatching {
-            val safe = posMs.coerceIn(0, p.duration.coerceAtLeast(0))
-            p.seekTo(safe)
-            Mp3State.positionMs = safe
-            Mp3Prefs.setLastPositionMs(this, safe)
-            updatePlaybackState()
-            Mp3State.notifyChanged()
-        }
+        val clamped = ms.coerceIn(0, p.duration.coerceAtLeast(0))
+        runCatching { p.seekTo(clamped) }
+        Mp3State.positionMs = clamped
+        Mp3Prefs.setLastPositionMs(this, clamped)
+        updateUiAndNotification()
     }
 
-    private fun playIndex(idx: Int, startPosMs: Int) {
-        val q = Mp3State.queue
-        if (idx !in q.indices) return
-        val track = q[idx]
+    private fun stopPlayback() {
+        main.removeCallbacks(ticker)
+        abandonFocus()
         releasePlayer()
-
-        Mp3State.index = idx
-        Mp3State.currentTitle = track.title
-        Mp3Prefs.setLastUri(this, track.uri.toString())
-        Mp3Prefs.setLastTitle(this, track.title)
-        Mp3Prefs.setLastPositionMs(this, startPosMs)
-
-        try {
-            val mp = MediaPlayer().apply {
-                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(applicationContext, track.uri)
-                setOnCompletionListener {
-                    if (Mp3Prefs.repeat(this@MusicService)) {
-                        playIndex(Mp3State.index, 0)
-                    } else {
-                        playNext()
-                    }
-                }
-                setOnErrorListener { _, _, _ ->
-                    Toast.makeText(
-                        applicationContext,
-                        "No se pudo reproducir: ${track.title}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    if (Mp3State.queue.size > 1) playNext() else stopPlayback()
-                    true
-                }
-                prepare()
-                if (startPosMs > 0 && startPosMs < duration) seekTo(startPosMs)
-                start()
+        Mp3State.isPlaying = false
+        Mp3State.notifyChanged()
+        Mp3WidgetProvider.updateAll(this)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION") stopForeground(true)
             }
-            player = mp
-            Mp3State.durationMs = mp.duration.coerceAtLeast(0)
-            Mp3State.positionMs = mp.currentPosition.coerceAtLeast(0)
-            Mp3State.isPlaying = true
-            applyBoost()
-            updatePlaybackState()
-            updateNotificationAndWidget()
-            main.removeCallbacks(ticker)
-            main.post(ticker)
-            Mp3State.notifyChanged()
-        } catch (_: Throwable) {
-            Toast.makeText(this, "Error al abrir: ${track.title}", Toast.LENGTH_SHORT).show()
-            if (q.size > 1) playNext() else stopPlayback()
         }
+        inForeground = false
+        stopSelf()
     }
 
     private fun applyBoost() {
         val p = player ?: return
+        val pct = Mp3State.boostPercent.coerceIn(100, 150)
         runCatching {
-            if (enhancer == null) {
-                enhancer = LoudnessEnhancer(p.audioSessionId)
+            if (pct <= 100) {
+                enhancer?.enabled = false
+            } else {
+                val e = enhancer ?: LoudnessEnhancer(p.audioSessionId).also { enhancer = it }
+                e.setTargetGain((pct - 100) * 18)
+                e.enabled = true
             }
-            val pct = Mp3State.boostPercent.coerceIn(100, 150)
-            val gainMb = (pct - 100) * 15 // 100% -> 0 mB, 150% -> 750 mB
-            enhancer?.setTargetGain(gainMb)
-            enhancer?.enabled = gainMb > 0
         }
     }
 
     private fun releasePlayer() {
-        runCatching {
-            enhancer?.enabled = false
-            enhancer?.release()
-        }
+        runCatching { enhancer?.release() }
         enhancer = null
-        runCatching {
-            player?.stop()
-        }
-        runCatching {
-            player?.reset()
-            player?.release()
-        }
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
         player = null
     }
 
-    private fun updatePlaybackState() {
-        val state = if (Mp3State.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        val actions = PlaybackState.ACTION_PLAY or
-            PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_SKIP_TO_NEXT or
-            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackState.ACTION_SEEK_TO or
-            PlaybackState.ACTION_STOP
-        mediaSession.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(actions)
-                .setState(state, Mp3State.positionMs.toLong(), if (Mp3State.isPlaying) 1f else 0f)
-                .build()
-        )
+    private fun startTicker() {
+        main.removeCallbacks(ticker)
+        main.post(ticker)
     }
 
-    private fun updateNotificationAndWidget() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification())
+    private fun ensureForeground() {
+        val notif = buildNotification()
+        if (!inForeground) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+                inForeground = true
+            }
+        } else {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, notif)
+        }
+    }
+
+    private fun updateUiAndNotification() {
+        val state = PlaybackState.Builder()
+            .setActions(
+                PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO or
+                    PlaybackState.ACTION_STOP
+            )
+            .setState(
+                if (Mp3State.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                Mp3State.positionMs.toLong(),
+                1f
+            )
+            .build()
+        mediaSession.setPlaybackState(state)
+        ensureForeground()
+        Mp3State.notifyChanged()
         Mp3WidgetProvider.updateAll(this)
     }
 
-    private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent {
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(CHANNEL_ID, "Reproductor MP3", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun servicePendingIntent(action: String, reqCode: Int): PendingIntent {
         val i = Intent(this, MusicService::class.java).setAction(action)
-        return PendingIntent.getService(
-            this,
-            requestCode,
-            i,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, reqCode, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        } else {
+            PendingIntent.getService(this, reqCode, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        }
     }
 
     private fun buildNotification(): Notification {
-        val openApp = Intent(this, MainActivity::class.java).apply {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_MP3)
         }
         val contentIntent = PendingIntent.getActivity(
-            this,
-            10,
-            openApp,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            this, 100, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val title = Mp3State.currentTitle.ifBlank { Mp3Prefs.lastTitle(this).ifBlank { "Reproductor MP3" } }
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val volPct = (curVol * 100) / maxVol
-        val subtitle = (if (Mp3State.isPlaying) "Reproduciendo" else "En pausa") + " · Vol $volPct%"
+        val artist = Mp3State.currentArtist.ifBlank { Mp3Prefs.lastArtist(this).ifBlank { "Biblioteca local" } }
+        val subtitle = (if (Mp3State.isPlaying) "Reproduciendo" else "En pausa") + " · " + artist
 
         val prevAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_previous, "Anterior",
-            servicePendingIntent(ACTION_PREV, 101)
+            android.R.drawable.ic_media_previous, "Anterior", servicePendingIntent(ACTION_PREV, 101)
         ).build()
         val playPauseAction = Notification.Action.Builder(
             if (Mp3State.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
@@ -418,16 +436,7 @@ class MusicService : Service() {
             servicePendingIntent(ACTION_TOGGLE, 102)
         ).build()
         val nextAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_next, "Siguiente",
-            servicePendingIntent(ACTION_NEXT, 103)
-        ).build()
-        val volDownAction = Notification.Action.Builder(
-            R.drawable.ic_mp3_vol_down, "Vol−",
-            servicePendingIntent(ACTION_VOL_DOWN, 104)
-        ).build()
-        val volUpAction = Notification.Action.Builder(
-            R.drawable.ic_mp3_vol_up, "Vol+",
-            servicePendingIntent(ACTION_VOL_UP, 105)
+            android.R.drawable.ic_media_next, "Siguiente", servicePendingIntent(ACTION_NEXT, 103)
         ).build()
 
         return Notification.Builder(this, CHANNEL_ID)
@@ -441,8 +450,6 @@ class MusicService : Service() {
             .addAction(prevAction)
             .addAction(playPauseAction)
             .addAction(nextAction)
-            .addAction(volDownAction)
-            .addAction(volUpAction)
             .setStyle(
                 Notification.MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
