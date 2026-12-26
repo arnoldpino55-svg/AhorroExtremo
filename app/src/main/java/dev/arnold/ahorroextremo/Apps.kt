@@ -117,6 +117,6 @@ object Apps {
         return AppItem(pkg, label, icon)
     }
 
-    private val PKG = Regex("^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$")
+    private val PKG = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
     fun validPkg(pkg: String) = PKG.matches(pkg)
 }

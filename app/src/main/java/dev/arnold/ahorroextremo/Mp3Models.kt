@@ -59,7 +59,7 @@ object Mp3Prefs {
     fun favorites(c: Context): Set<String> = HashSet(p(c).getStringSet("favorites", emptySet()) ?: emptySet())
     fun isFavorite(c: Context, uri: String): Boolean = uri in favorites(c)
     fun toggleFavorite(c: Context, uri: String): Boolean {
-        val s = favorites(c)
+        val s = HashSet(favorites(c))
         val nowFav = if (uri in s) { s -= uri; false } else { s += uri; true }
         p(c).edit().putStringSet("favorites", s).apply()
         return nowFav

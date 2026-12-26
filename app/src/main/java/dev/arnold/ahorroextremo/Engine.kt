@@ -177,7 +177,7 @@ object Engine {
         val toStop = running.intersect(userPkgs).filter { it !in protected && Apps.validPkg(it) }
         for (chunk in toStop.chunked(15)) {
             val args = chunk.joinToString(" ")
-            sh.run("for p in " + args + "; do am force-stop \"$p\" >/dev/null 2>&1; done", quiet = true)
+            sh.run("for p in " + args + "; do am force-stop \"\$p\" >/dev/null 2>&1; done", quiet = true)
         }
         sh.run("am kill-all", quiet = true)
         log(c, "Paso 1 listo: " + toStop.size + " apps en ejecución cerradas.")
@@ -200,8 +200,8 @@ object Engine {
             val args = chunk.joinToString(" ")
             sh.run(
                 "for p in " + args + "; do " +
-                    "cmd appops set \"$p\" RUN_IN_BACKGROUND ignore >/dev/null 2>&1; " +
-                    "am set-standby-bucket \"$p\" restricted >/dev/null 2>&1; " +
+                    "cmd appops set \"\$p\" RUN_IN_BACKGROUND ignore >/dev/null 2>&1; " +
+                    "am set-standby-bucket \"\$p\" restricted >/dev/null 2>&1; " +
                 "done",
                 quiet = true
             )
@@ -244,8 +244,8 @@ object Engine {
                 val args = chunk.joinToString(" ")
                 sh.run(
                     "for p in " + args + "; do " +
-                        "cmd appops set \"$p\" RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
-                        "am set-standby-bucket \"$p\" active >/dev/null 2>&1; " +
+                        "cmd appops set \"\$p\" RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                        "am set-standby-bucket \"\$p\" active >/dev/null 2>&1; " +
                     "done",
                     quiet = true
                 )
@@ -333,7 +333,7 @@ object Engine {
         val remaining = (targets - knownBlocked).toList()
         for (chunk in remaining.chunked(20)) {
             val args = chunk.joinToString(" ")
-            sh.run("for p in " + args + "; do pm unsuspend --user 0 \"$p\" >/dev/null 2>&1; done", quiet = true)
+            sh.run("for p in " + args + "; do pm unsuspend --user 0 \"\$p\" >/dev/null 2>&1; done", quiet = true)
         }
 
         val toRestoreBg = HashSet<String>().apply {
@@ -349,7 +349,7 @@ object Engine {
 
         Prefs.clearEverFrozen(c)
         Prefs.clearRestrictedByMode(c)
-        ZzzPrefs.clearAll(c)
+        ZzzPrefs.setSuspended(c, emptySet()); ZzzPrefs.setRestricted(c, emptySet()); ZzzPrefs.setHibernated(c, emptySet())
 
         val disabledAfter = listPackages(sh, "-d").intersect(userPkgs)
         val suspendedAfter = suspendedFromPm(c).intersect(userPkgs)

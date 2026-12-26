@@ -91,7 +91,6 @@ class MainActivity : BaseActivity() {
         runOnUiThread { updateMp3Card() }
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

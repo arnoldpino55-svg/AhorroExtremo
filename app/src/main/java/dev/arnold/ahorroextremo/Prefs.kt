@@ -52,7 +52,7 @@ object Prefs {
     /** Packages whose background was restricted by safe mode activation (restored on exit). */
     fun restrictedByMode(c: Context): Set<String> = HashSet(p(c).getStringSet("restrictedByMode", emptySet()) ?: emptySet())
     fun addRestrictedByMode(c: Context, pkg: String) {
-        val s = restrictedByMode(c); s += pkg
+        val s = HashSet(restrictedByMode(c)); s += pkg
         p(c).edit().putStringSet("restrictedByMode", s).apply()
     }
     fun clearRestrictedByMode(c: Context) { p(c).edit().remove("restrictedByMode").apply() }
@@ -60,11 +60,11 @@ object Prefs {
     /** Every package this app has ever disabled/suspended (legacy rescue). */
     fun everFrozen(c: Context): Set<String> = HashSet(p(c).getStringSet("ever", emptySet()) ?: emptySet())
     fun addEverFrozen(c: Context, pkg: String) {
-        val s = everFrozen(c); s += pkg
+        val s = HashSet(everFrozen(c)); s += pkg
         p(c).edit().putStringSet("ever", s).apply()
     }
     fun removeEverFrozen(c: Context, pkg: String) {
-        val s = everFrozen(c); s -= pkg
+        val s = HashSet(everFrozen(c)); s -= pkg
         p(c).edit().putStringSet("ever", s).apply()
     }
     fun clearEverFrozen(c: Context) { p(c).edit().remove("ever").apply() }
